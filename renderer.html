@@ -57,84 +57,63 @@
         <!-- Боковая панель -->
         <aside id="sidebar" class="sidebar">
             <div class="sidebar-header">
-                <span>📁 AB Runner <small id="appVersionBadge" class="app-version-badge"></small></span>
-            </div>
+                <div class="sidebar-brand">
+                    <span class="sidebar-brand-mark">⚡</span>
+                    <span class="sidebar-brand-name">AB Runner</span>
+                    <small id="appVersionBadge" class="app-version-badge"></small>
+                </div>
+                <div class="sidebar-header-actions">
+                    <button id="newRootCollectionBtn" class="sidebar-icon-btn" title="Новый запрос (Ctrl+N)">＋</button>
+                    <button id="newFolderBtn" class="sidebar-icon-btn" title="Новая папка">📁</button>
+                    <div class="functions-dropdown">
+                        <button id="sidebarFunctionsBtn" class="sidebar-icon-btn" title="Ещё">⋯</button>
+                        <div id="sidebarFunctionsMenu" class="sidebar-functions-menu">
+                            <div class="global-toolbar">
+                                <button id="globalJsonGeneratorBtn" title="Создать JSON">{} JSON</button>
 
-            <div class="update-panel">
-                <div id="updateStatus" class="update-status">Обновления: не проверялись</div>
-                <div class="update-actions">
-                    <button id="checkUpdateBtn" class="secondary">Проверить</button>
-                    <button id="downloadUpdateBtn" class="secondary" style="display: none;">Скачать</button>
-                    <button id="installUpdateBtn" style="display: none;">Установить</button>
+                                <div class="import-dropdown">
+                                    <button id="globalImportBtn">⇩ Postman</button>
+                                    <div id="importDropdownMenu" class="dropdown-menu">
+                                        <button id="importFilesBtn">📄 Выбрать файлы</button>
+                                        <button id="importFolderBtn">📁 Выбрать папку</button>
+                                    </div>
+                                </div>
+
+                                <button id="scriptLabBtn" title="Создать script-запрос">⚙ Script</button>
+                                <button id="hotkeysBtn" title="Горячие клавиши (F1)">⌨ Клавиши</button>
+
+                                <div class="data-dropdown">
+                                    <button id="appDataBtn">💾 Данные</button>
+                                    <div id="appDataMenu" class="dropdown-menu">
+                                        <button id="exportAppDataBtn" title="Экспортировать все данные приложения">⇧ Экспорт backup</button>
+                                        <button id="importAppDataBtn" title="Импортировать backup и заменить текущие данные">⇩ Восстановить backup</button>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
                 </div>
             </div>
 
-            <!-- Окружения -->
-            <div class="target-selector">
-                <div class="target-selector-row environment-selector">
-                    <select id="environmentSelect" title="Select environment">
-                        <option value="">No Environment</option>
-                    </select>
-                    <button id="manageEnvBtnGlobal" title="Manage environments">Env</button>
-                    <button id="toggleRightPanelBtn" title="Variables panel">{}</button>
-                </div>
-
-                <div class="target-selector-row platform-selector">
-                    <select id="platformSelect" title="Active platform for {{platform}}">
-                        <option value="">No Platform</option>
-                    </select>
-                    <button id="addPlatformBtn" title="Add platform">Add</button>
-                    <button id="deletePlatformBtn" title="Delete selected platform">Del</button>
-                </div>
-            </div>
-
-            <!-- Поиск -->
             <div class="sidebar-search">
-                <input type="text" id="searchInput" placeholder="🔍 Поиск коллекций...">
+                <span class="sidebar-search-icon">⌕</span>
+                <input type="text" id="searchInput" placeholder="Поиск коллекций">
             </div>
 
-            <!-- Дерево коллекций -->
+            <div class="sidebar-section-header">
+                <span class="sidebar-section-title">Коллекции</span>
+                <span id="collectionsCount" class="sidebar-section-count">0</span>
+            </div>
+
             <div id="treeContainer" class="tree-container"></div>
 
-            <!-- Футер сайдбара -->
             <div class="sidebar-footer">
-                <div class="functions-dropdown">
-                    <button id="sidebarFunctionsBtn" class="sidebar-functions-btn">Функции</button>
-                    <div id="sidebarFunctionsMenu" class="sidebar-functions-menu">
-                        <div class="global-toolbar">
-                    <button id="globalJsonGeneratorBtn" title="Создать JSON">{} JSON</button>
-
-                    <div class="import-dropdown">
-                        <button id="globalImportBtn">⇩ Postman</button>
-                        <div id="importDropdownMenu" class="dropdown-menu">
-                            <button id="importFilesBtn">📄 Выбрать файлы</button>
-                            <button id="importFolderBtn">📁 Выбрать папку</button>
-                        </div>
-                    </div>
-
-                    <button id="newFolderBtn" title="Создать папку">📁 Папка</button>
-                    <button id="newRootCollectionBtn" title="Создать запрос">＋ Запрос</button>
-                    <button id="scriptLabBtn" title="Создать script-запрос">⚙ Script</button>
-                    <button id="hotkeysBtn" title="Горячие клавиши (F1)">⌨ Клавиши</button>
-
-                    <div class="data-dropdown">
-                        <button id="appDataBtn">💾 Данные</button>
-                        <div id="appDataMenu" class="dropdown-menu">
-                            <button id="exportAppDataBtn" title="Экспортировать все данные приложения">⇧ Экспорт backup</button>
-                            <button id="importAppDataBtn" title="Импортировать backup и заменить текущие данные">⇩ Восстановить backup</button>
-                        </div>
-                    </div>
-                        </div>
-                    </div>
-                </div>
-
                 <div id="themeToggle" class="theme-toggle" data-tooltip="Тема: Тёмная. Кликните для смены">
                     <button id="themeToggleBtn" class="theme-icon-btn">🌙</button>
                     <div id="themeColorIndicator" class="theme-color-indicator"></div>
                     <span id="themeName" class="theme-label-mini">Тёмная</span>
                 </div>
-
-                <button id="toggleSidebarBtn">Скрыть панель</button>
+                <button id="toggleSidebarBtn" class="sidebar-collapse-btn" title="Скрыть панель">«</button>
             </div>
         </aside>
 
@@ -151,6 +130,20 @@
                     <input id="workspaceTabsLimitInput" type="number" min="1" max="30" value="10">
                 </label>
                 <div id="collectionTabs" class="collection-tabs"></div>
+                <div id="workspaceEnv" class="workspace-env">
+                    <select id="environmentSelect" title="Select environment">
+                        <option value="">No Environment</option>
+                    </select>
+                    <button id="manageEnvBtnGlobal" title="Manage environments">Env</button>
+                    <button id="toggleRightPanelBtn" title="Variables panel">{}</button>
+                    <div class="target-selector-row platform-selector">
+                        <select id="platformSelect" title="Active platform for {{platform}}">
+                            <option value="">No Platform</option>
+                        </select>
+                        <button id="addPlatformBtn" title="Add platform">Add</button>
+                        <button id="deletePlatformBtn" title="Delete selected platform">Del</button>
+                    </div>
+                </div>
             </div>
 
             <!-- Пустое состояние -->
@@ -622,6 +615,18 @@ return response.data;</textarea>
     <button id="globalHistoryBtn" class="global-history-btn" title="Глобальная история">📜 История</button>
 
     <script type="module" src="src/renderer/app.js"></script>
+    <!-- Автообновление: показывается только когда есть что скачать/установить -->
+    <div id="updateBanner" class="update-banner" hidden>
+        <div class="update-banner-head">
+            <span id="updateStatus" class="update-status">Обновления: не проверялись</span>
+            <button id="dismissUpdateBtn" class="update-banner-close" title="Скрыть">✕</button>
+        </div>
+        <div class="update-banner-actions">
+            <button id="checkUpdateBtn" class="secondary" style="display: none;">Проверить</button>
+            <button id="downloadUpdateBtn" class="secondary" style="display: none;">Скачать</button>
+            <button id="installUpdateBtn" style="display: none;">Установить</button>
+        </div>
+    </div>
 </body>
 
 </html>

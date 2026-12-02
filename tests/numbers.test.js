@@ -5,11 +5,17 @@ const {
   clampInt,
   clampDelay,
   clampScriptTimeout,
+  clampRequestTimeout,
+  clampRequestRetries,
+  MIN_REQUEST_TIMEOUT_MS,
+  MAX_REQUEST_TIMEOUT_MS,
 } = require('../src/shared/numbers');
 const {
   clampInt: rendererClampInt,
   clampDelay: rendererClampDelay,
   clampScriptTimeout: rendererClampScriptTimeout,
+  clampRequestTimeout: rendererClampRequestTimeout,
+  clampRequestRetries: rendererClampRequestRetries,
 } = require('../src/renderer/utils.js');
 
 describe('clampInt', () => {
@@ -88,6 +94,45 @@ describe('clampScriptTimeout', () => {
   });
 });
 
+
+describe('clampRequestTimeout', () => {
+  test('keeps configured values', () => {
+    expect(clampRequestTimeout(5000)).toBe(5000);
+    expect(clampRequestTimeout('15000')).toBe(15000);
+  });
+
+  test('empty means the legacy default (1000000 ms)', () => {
+    expect(clampRequestTimeout('')).toBe(1000000);
+    expect(clampRequestTimeout(undefined)).toBe(1000000);
+  });
+
+  test('clamps to [1s, 1h]', () => {
+    expect(clampRequestTimeout(10)).toBe(MIN_REQUEST_TIMEOUT_MS);
+    expect(clampRequestTimeout(0)).toBe(MIN_REQUEST_TIMEOUT_MS);
+    expect(clampRequestTimeout(99999999)).toBe(MAX_REQUEST_TIMEOUT_MS);
+  });
+
+  test('handles garbage safely', () => {
+    expect(clampRequestTimeout('abc', 7000)).toBe(7000);
+    expect(clampRequestTimeout('1e21')).toBe(MAX_REQUEST_TIMEOUT_MS);
+    expect(Number.isSafeInteger(clampRequestTimeout('00677045499780734996'))).toBe(true);
+  });
+});
+
+describe('clampRequestRetries', () => {
+  test('keeps 0..10', () => {
+    expect(clampRequestRetries(0)).toBe(0);
+    expect(clampRequestRetries(3)).toBe(3);
+    expect(clampRequestRetries('10')).toBe(10);
+  });
+
+  test('clamps out-of-range and garbage', () => {
+    expect(clampRequestRetries(-5)).toBe(0);
+    expect(clampRequestRetries(999)).toBe(10);
+    expect(clampRequestRetries('abc')).toBe(0);
+    expect(clampRequestRetries('')).toBe(0);
+  });
+});
 describe('renderer copies of the number helpers', () => {
   // The renderer duplicates these helpers because it cannot require CommonJS
   // modules; make sure both copies stay in sync.
@@ -100,6 +145,12 @@ describe('renderer copies of the number helpers', () => {
     }
     for (const value of [10, 0, 5000, 99999999, 'abc', undefined]) {
       expect(rendererClampScriptTimeout(value, 7000)).toBe(clampScriptTimeout(value, 7000));
+    }
+    for (const value of [5000, '15000', '', undefined, 'abc', 99999999]) {
+      expect(rendererClampRequestTimeout(value, 7000)).toBe(clampRequestTimeout(value, 7000));
+    }
+    for (const value of [0, 3, '10', -5, 999, 'abc', '']) {
+      expect(rendererClampRequestRetries(value)).toBe(clampRequestRetries(value));
     }
   });
 });

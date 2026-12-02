@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld('api', {
     onStop: (callback) => ipcRenderer.on('collection-stopped', () => callback()),
     sendSingleRequest: (step, testData, collectionName, environment, collectionSteps, collectionId) =>
         ipcRenderer.invoke('send-single-request', { step, testData, collectionName, collectionId, environment, collectionSteps }),
+    buildCurl: (step, environment) => ipcRenderer.invoke('build-curl', { step, environment }),
     runScriptLab: (code, data, environment, timeout) =>
         ipcRenderer.invoke('run-script-lab', { code, data, environment, timeout }),
     getHistory: (query) => ipcRenderer.invoke('get-history', query),
@@ -28,6 +29,7 @@ contextBridge.exposeInMainWorld('api', {
     updateRecentCollection: (collectionId, reason) => ipcRenderer.invoke('update-recent-collection', collectionId, reason),
     getRecentCollections: () => ipcRenderer.invoke('get-recent-collections'),
     onShowHotkeys: (callback) => ipcRenderer.on('show-hotkeys', () => callback()),
+  onMenuCheckUpdates: (callback) => ipcRenderer.on('menu-check-updates', () => callback()),
 
 });
 

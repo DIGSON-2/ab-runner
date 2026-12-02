@@ -1,4 +1,5 @@
 export const treeContainer = document.getElementById('treeContainer');
+export const collectionsCount = document.getElementById('collectionsCount');
 export const workspaceTabsBar = document.getElementById('workspaceTabsBar');
 export const workspaceTabsTitle = document.getElementById('workspaceTabsTitle');
 export const workspaceTabsLimitInput = document.getElementById('workspaceTabsLimitInput');
@@ -73,6 +74,8 @@ export const updateStatusEl = document.getElementById('updateStatus');
 export const checkUpdateBtn = document.getElementById('checkUpdateBtn');
 export const installUpdateBtn = document.getElementById('installUpdateBtn');
 export const downloadUpdateBtn = document.getElementById('downloadUpdateBtn');
+export const updateBanner = document.getElementById('updateBanner');
+export const dismissUpdateBtn = document.getElementById('dismissUpdateBtn');
 export const environmentSelect = document.getElementById('environmentSelect');
 export const platformSelect = document.getElementById('platformSelect');
 export const addPlatformBtn = document.getElementById('addPlatformBtn');

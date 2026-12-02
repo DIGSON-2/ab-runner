@@ -6,6 +6,8 @@ import {
   clampInt,
   clampDelay,
   clampScriptTimeout,
+  clampRequestTimeout,
+  clampRequestRetries,
   MAX_DELAY_MS,
 } from './utils.js';
 import { collectionRelevance } from './search.js';
@@ -52,6 +54,7 @@ let openTabsLimit = readOpenTabsLimit();
 // ================== DOM Elements ==================
 const {
   treeContainer,
+  collectionsCount,
   workspaceTabsBar,
   workspaceTabsTitle,
   workspaceTabsLimitInput,
@@ -123,6 +126,8 @@ const {
   sidebarToggleBtn,
   appVersionBadge,
   updateStatusEl,
+  updateBanner,
+  dismissUpdateBtn,
   checkUpdateBtn,
   installUpdateBtn,
   downloadUpdateBtn,
@@ -525,7 +530,14 @@ function normalizeStepScripts(step) {
   };
 
   if (step.documentation == null) step.documentation = '';
-  if (!['headers', 'auth', 'body', 'scripts', 'documentation'].includes(step.activeTab)) step.activeTab = 'body';
+  if (step.enabled === undefined) step.enabled = true;
+  step.retries = clampRequestRetries(step.retries);
+  if (step.timeout != null && step.timeout !== '') step.timeout = clampRequestTimeout(step.timeout);
+  else delete step.timeout;
+  step.insecure = step.insecure === true;
+  if (!['headers', 'auth', 'body', 'scripts', 'documentation', 'settings'].includes(step.activeTab)) {
+    step.activeTab = 'body';
+  }
 }
 
 function applyRuntimeEnvironmentValues(values = {}) {
@@ -569,6 +581,9 @@ async function renderAppVersion() {
   }
 }
 
+let updateBannerDismissed = false;
+const UPDATE_BANNER_TYPES = new Set(['available', 'available-manual', 'downloading', 'downloaded']);
+
 function setUpdateStatus(message, type = 'idle', detail = '') {
   if (!updateStatusEl) return;
   updateStatusEl.textContent = message;
@@ -577,6 +592,13 @@ function setUpdateStatus(message, type = 'idle', detail = '') {
   updateStatusEl.title = detail || '';
   // «Проверка...» — временный статус, к нему не возвращаемся после cooldown.
   if (type !== 'checking') lastStableUpdateStatus = { message, type };
+  // Новая проверка снова показывает баннер, если обновление найдено.
+  if (type === 'checking') updateBannerDismissed = false;
+  if (updateBanner) {
+    if (UPDATE_BANNER_TYPES.has(type) && !updateBannerDismissed) updateBanner.hidden = false;
+    else if (!UPDATE_BANNER_TYPES.has(type)) updateBanner.hidden = true;
+  }
+  if (installUpdateBtn && type !== 'downloaded') installUpdateBtn.style.display = 'none';
 }
 
 let lastStableUpdateStatus = { message: 'Обновления: не проверялись', type: 'idle' };
@@ -657,25 +679,42 @@ function applyUpdateCheckResult(result) {
     const kind = result.error === 'Auto updates work only in packaged builds' ? 'disabled' : result.rateLimited ? 'available-manual' : 'error';
     setUpdateStatus(message, kind);
     toast(message, result.rateLimited ? 'warning' : 'error', result.rateLimited ? 6500 : 5000);
-    if (result.fallback) showUpdateDownloadButton(result.fallback.downloadUrl || result.fallback.pageUrl);
+    if (result.fallback) {
+      showUpdateDownloadButton(result.fallback.downloadUrl || result.fallback.pageUrl);
+      if (kind === 'error') {
+        updateBannerDismissed = false;
+        setUpdateStatus(message, 'available-manual', result.error || '');
+      }
+    }
+  }
+}
+
+async function runUpdateCheck() {
+  if (!window.api.checkForUpdates) return;
+  updateBannerDismissed = false;
+  if (checkUpdateBtn) checkUpdateBtn.disabled = true;
+  setUpdateStatus('Проверка обновлений...', 'checking');
+  try {
+    const result = await window.api.checkForUpdates({ manual: true });
+    if (result?.upToDate) toast(`Установлена последняя версия (v${result.version})`, 'success', 3000);
+    applyUpdateCheckResult(result);
+  } catch (e) {
+    setUpdateStatus('Ошибка проверки обновлений', 'error');
+    toast('Ошибка проверки обновлений: ' + e.message, 'error');
+  } finally {
+    if (checkUpdateBtn) checkUpdateBtn.disabled = false;
   }
 }
 
 function initUpdateUi() {
-  if (checkUpdateBtn) {
-    checkUpdateBtn.addEventListener('click', async () => {
-      if (!window.api.checkForUpdates) return;
-      checkUpdateBtn.disabled = true;
-      setUpdateStatus('Проверка обновлений...', 'checking');
-      try {
-        const result = await window.api.checkForUpdates({ manual: true });
-        applyUpdateCheckResult(result);
-      } catch (e) {
-        setUpdateStatus('Ошибка проверки обновлений', 'error');
-        toast('Ошибка проверки обновлений: ' + e.message, 'error');
-      } finally {
-        checkUpdateBtn.disabled = false;
-      }
+  if (checkUpdateBtn) checkUpdateBtn.addEventListener('click', runUpdateCheck);
+
+  if (window.api.onMenuCheckUpdates) window.api.onMenuCheckUpdates(() => runUpdateCheck());
+
+  if (updateBanner && dismissUpdateBtn) {
+    dismissUpdateBtn.addEventListener('click', () => {
+      updateBannerDismissed = true;
+      updateBanner.hidden = true;
     });
   }
 
@@ -719,6 +758,10 @@ function initUpdateUi() {
     setUpdateStatus(formatUpdateStatus(data), data.status || 'idle', data.message || '');
     if (data.fallback) {
       showUpdateDownloadButton(data.fallback.downloadUrl || data.fallback.pageUrl);
+      if (data.status === 'error') {
+        updateBannerDismissed = false;
+        setUpdateStatus(formatUpdateStatus(data), 'available-manual', data.message || '');
+      }
     } else if (['available', 'downloading', 'downloaded', 'current', 'checking'].includes(data.status)) {
       hideUpdateDownloadButton();
     }
@@ -726,6 +769,7 @@ function initUpdateUi() {
 
   window.updater.onUpdateAvailable?.((event, info) => {
     const version = info?.version ? ` ${info.version}` : '';
+    updateBannerDismissed = false;
     hideUpdateDownloadButton();
     setUpdateStatus(`Доступно обновление${version}. Скачиваю...`, 'available');
     toast(`Доступно обновление${version}`, 'info', 4000);
@@ -739,7 +783,7 @@ function initUpdateUi() {
     hideUpdateDownloadButton();
     setUpdateStatus('Обновление загружено', 'downloaded');
     if (installUpdateBtn) installUpdateBtn.style.display = 'inline-flex';
-    toast('Обновление загружено. Нажмите "Установить".', 'success', 6000);
+    toast('Обновление загружено — нажмите «Установить» в баннере справа снизу', 'success', 6000);
   });
 
   window.updater.onUpdateNotAvailable?.(() => {
@@ -749,7 +793,10 @@ function initUpdateUi() {
 
   window.updater.onUpdateError?.((data) => {
     // Не затираем подсказку «скачайте вручную», если она уже показана.
-    if (manualUpdateUrl) return;
+    if (manualUpdateUrl) {
+      setUpdateStatus(`Ошибка обновления: ${data?.message || 'неизвестная ошибка'}. Скачайте установщик вручную.`, 'available-manual');
+      return;
+    }
     setUpdateStatus(data?.message || 'Ошибка обновления', 'error');
   });
 
@@ -1889,7 +1936,7 @@ function renderFolderChildren(folderId, container, level) {
       div.dataset.folderId = folder.id;
       div.draggable = true;
       div.style.paddingLeft = level * 16 + 'px';
-      const nm = txt('span', '📁 ' + (folder.name || 'Без названия'), 'folder-name');
+      const nm = txt('span', folder.name || 'Без названия', 'folder-name');
       const acts = document.createElement('div');
       acts.className = 'folder-actions';
       const addB = document.createElement('button');
@@ -2059,6 +2106,7 @@ function renderFolderContents(fid, c, l) {
 let treeListeners = false;
 function renderTree() {
   prepareSearchState();
+  if (collectionsCount) collectionsCount.textContent = String((data.collections || []).length);
   treeContainer.innerHTML = '';
   if (searchQuery) {
     renderSearchResults();
@@ -2112,6 +2160,35 @@ function renderSearchResults() {
     .sort((a, b) => b.score - a.score);
   results.forEach((result) => renderCollectionItemWithFolder(result.col, treeContainer, result.folderPath));
 }
+function duplicateStep(step, idx) {
+  if (!activeCollection || !step) return;
+  const copy = JSON.parse(JSON.stringify(step));
+  copy.id = generateStepId();
+  copy.name = `${step.name || `Шаг ${idx + 1}`} (копия)`;
+  activeCollection.steps.splice(idx + 1, 0, copy);
+  saveData();
+  renderSteps();
+  toast('Шаг скопирован', 'success');
+}
+
+function duplicateCollection(collection) {
+  if (!collection) return;
+  const copy = JSON.parse(JSON.stringify(collection));
+  copy.id = generateUniqueId();
+  copy.name = `${collection.name || 'Без названия'} (копия)`;
+  copy.steps = Array.isArray(copy.steps) ? copy.steps.map((s) => ({ ...s, id: generateStepId() })) : [];
+  delete copy.results;
+  const index = data.collections.findIndex((c) => c.id === collection.id);
+  data.collections.splice(index >= 0 ? index + 1 : data.collections.length, 0, copy);
+  if (searchQuery) {
+    searchQuery = '';
+    searchInput.value = '';
+  }
+  saveData();
+  renderTree();
+  selectCollection(copy.id);
+  toast('Коллекция скопирована', 'success');
+}
 function renderCollectionItemWithFolder(col, container, folderPath) {
   const div = document.createElement('div');
   div.className = `collection-item search-result${activeCollectionId === col.id ? ' active' : ''}`;
@@ -2134,7 +2211,15 @@ function renderCollectionItemWithFolder(col, container, folderPath) {
   const del = document.createElement('button');
   del.className = 'delete-collection-btn';
   del.textContent = '✕';
-  div.append(nm, del);
+  const dup = document.createElement('button');
+  dup.className = 'duplicate-collection-btn';
+  dup.textContent = '⧉';
+  dup.title = 'Дублировать коллекцию';
+  dup.addEventListener('click', (e) => {
+    e.stopPropagation();
+    duplicateCollection(col);
+  });
+  div.append(nm, dup, del);
   if (folderPath) {
     const pathLabel = document.createElement('div');
     pathLabel.className = 'search-folder-path';
@@ -2142,7 +2227,7 @@ function renderCollectionItemWithFolder(col, container, folderPath) {
     div.appendChild(pathLabel);
   }
   div.addEventListener('click', (e) => {
-    if (e.target.classList.contains('delete-collection-btn')) return;
+    if (e.target.classList.contains('delete-collection-btn') || e.target.classList.contains('duplicate-collection-btn')) return;
     if (div.classList.contains('search-result')) {
       searchQuery = '';
       searchInput.value = '';
@@ -2237,9 +2322,17 @@ function renderCollectionItem(col, container, lvl) {
   const del = document.createElement('button');
   del.className = 'delete-collection-btn';
   del.textContent = '✕';
-  div.append(nm, del);
+  const dup = document.createElement('button');
+  dup.className = 'duplicate-collection-btn';
+  dup.textContent = '⧉';
+  dup.title = 'Дублировать коллекцию';
+  dup.addEventListener('click', (e) => {
+    e.stopPropagation();
+    duplicateCollection(col);
+  });
+  div.append(nm, dup, del);
   div.addEventListener('click', (e) => {
-    if (e.target.classList.contains('delete-collection-btn')) return;
+    if (e.target.classList.contains('delete-collection-btn') || e.target.classList.contains('duplicate-collection-btn')) return;
     selectCollection(col.id);
   });
   del.addEventListener('click', async (e) => {
@@ -2764,8 +2857,7 @@ function renderCollectionEditor() {
   renderSteps();
 }
 function getCollectionIcon(c) {
-  if (isScriptCollection(c)) return '⚙';
-  return !c.steps || !c.steps.length ? '' : '📄';
+  return isScriptCollection(c) ? '⚙' : '';
 }
 function getCollectionMethodBadge(c) {
   if (isScriptCollection(c)) return 'SCRIPT';
@@ -2820,6 +2912,16 @@ function createStepCard(step, idx) {
   const hdr = document.createElement('div');
   hdr.className = 'step-header';
   const stepTitle = step.name || `Шаг ${idx + 1}`;
+  const enabledCb = document.createElement('input');
+  enabledCb.type = 'checkbox';
+  enabledCb.className = 'step-enabled-toggle';
+  enabledCb.checked = step.enabled !== false;
+  enabledCb.title = 'Выполнять в Runner';
+  enabledCb.onchange = () => {
+    step.enabled = enabledCb.checked;
+    card.classList.toggle('step-disabled', !enabledCb.checked);
+    debouncedSave();
+  };
   const nm = txt('span', truncateName(stepTitle, 48), 'step-name');
   nm.title = stepTitle;
   const acts = document.createElement('div');
@@ -2830,11 +2932,32 @@ function createStepCard(step, idx) {
   sendB.textContent = '▶ Send';
   sendB.onclick = () => openSendModal(step);
 
+  const dupB = document.createElement('button');
+  dupB.className = 'step-icon-btn';
+  dupB.textContent = '⧉';
+  dupB.title = 'Дублировать шаг';
+  dupB.onclick = () => duplicateStep(step, idx);
+
   const curlB = document.createElement('button');
   curlB.className = 'curl-import-btn';
   curlB.textContent = '📋 cURL';
   curlB.title = 'Импорт cURL';
   curlB.onclick = () => importStepFromCurl(step, idx);
+
+  const copyCurlB = document.createElement('button');
+  copyCurlB.className = 'step-icon-btn';
+  copyCurlB.textContent = '📤';
+  copyCurlB.title = 'Скопировать как cURL';
+  copyCurlB.onclick = async () => {
+    if (!window.api.buildCurl) return;
+    try {
+      const res = await window.api.buildCurl(step, getActiveEnvironment());
+      if (res && res.success) copyToClipboard(res.command, 'cURL скопирован');
+      else toast('Не удалось собрать cURL: ' + (res?.error || 'ошибка'), 'error');
+    } catch (e) {
+      toast('Ошибка cURL: ' + e.message, 'error');
+    }
+  };
 
   const delB = document.createElement('button');
   delB.className = 'danger';
@@ -2849,9 +2972,10 @@ function createStepCard(step, idx) {
     }
   };
 
-  acts.append(sendB, curlB, delB);
-  hdr.append(nm, acts);
+  acts.append(sendB, dupB, curlB, copyCurlB, delB);
+  hdr.append(enabledCb, nm, acts);
   card.appendChild(hdr);
+  card.classList.toggle('step-disabled', step.enabled === false);
 
   // ================== Name ==================
   const nf = document.createElement('div');
@@ -2943,6 +3067,7 @@ function createStepCard(step, idx) {
   crt('body', 'Body');
   crt('scripts', 'Scripts');
   crt('documentation', '\u0414\u043e\u043a\u0443\u043c\u0435\u043d\u0442\u0430\u0446\u0438\u044f');
+  crt('settings', '\u041d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438');
   card.appendChild(tc);
 
   const validStepTabs = new Set(Object.keys(tb));
@@ -3989,7 +4114,79 @@ function createStepCard(step, idx) {
   renderBodyForm();
   tbc.body.appendChild(bodyContainer);
 
-  card.append(tbc.headers, tbc.auth, tbc.body, tbc.scripts, tbc.documentation);
+  // ================== Settings Tab ==================
+  const settingsContainer = document.createElement('div');
+  settingsContainer.className = 'step-settings';
+
+  const settingsHint = txt(
+    'div',
+    'Таймаут, повторы и проверка SSL применяются и к Send, и к Runner. Повторы срабатывают на сетевые ошибки, таймаут, 5xx и 429 (пауза 0.4–5 с).',
+    'step-settings-hint',
+  );
+
+  const timeoutField = document.createElement('div');
+  timeoutField.className = 'field';
+  timeoutField.appendChild(txt('label', 'Таймаут запроса, мс'));
+  const timeoutInput = document.createElement('input');
+  timeoutInput.type = 'number';
+  timeoutInput.min = '1000';
+  timeoutInput.max = '3600000';
+  timeoutInput.step = '1000';
+  timeoutInput.placeholder = '1000000 (по умолчанию)';
+  timeoutInput.value = step.timeout != null ? String(step.timeout) : '';
+  timeoutInput.addEventListener('input', () => {
+    const raw = timeoutInput.value.trim();
+    if (!raw) delete step.timeout;
+    else step.timeout = clampRequestTimeout(raw);
+    debouncedSave();
+  });
+  timeoutInput.addEventListener('blur', () => {
+    timeoutInput.value = step.timeout != null ? String(step.timeout) : '';
+  });
+  timeoutField.appendChild(timeoutInput);
+
+  const retriesField = document.createElement('div');
+  retriesField.className = 'field';
+  retriesField.appendChild(txt('label', 'Повторов при ошибке'));
+  const retriesInput = document.createElement('input');
+  retriesInput.type = 'number';
+  retriesInput.min = '0';
+  retriesInput.max = '10';
+  retriesInput.step = '1';
+  retriesInput.value = String(step.retries || 0);
+  retriesInput.addEventListener('input', () => {
+    step.retries = clampRequestRetries(retriesInput.value);
+    debouncedSave();
+  });
+  retriesInput.addEventListener('blur', () => {
+    retriesInput.value = String(step.retries || 0);
+  });
+  retriesField.appendChild(retriesInput);
+
+  const insecureRow = document.createElement('div');
+  insecureRow.className = 'step-insecure-row';
+  const insecureCb = document.createElement('input');
+  insecureCb.type = 'checkbox';
+  insecureCb.checked = step.insecure === true;
+  insecureCb.addEventListener('change', () => {
+    step.insecure = insecureCb.checked;
+    debouncedSave();
+  });
+  const insecureText = document.createElement('span');
+  insecureText.textContent = 'Не проверять SSL-сертификат (https)';
+  insecureRow.append(insecureCb, insecureText);
+  insecureRow.addEventListener('click', (e) => {
+    if (e.target === insecureCb) return;
+    insecureCb.checked = !insecureCb.checked;
+    step.insecure = insecureCb.checked;
+    debouncedSave();
+  });
+  const insecureHint = txt('div', 'Полезно для внутренних API с самоподписанным сертификатом. Включайте осознанно.', 'step-settings-hint');
+
+  settingsContainer.append(settingsHint, timeoutField, retriesField, insecureRow, insecureHint);
+  tbc.settings.appendChild(settingsContainer);
+
+  card.append(tbc.headers, tbc.auth, tbc.body, tbc.scripts, tbc.documentation, tbc.settings);
 
   // ================== Save Logic ==================
   const save = () => {
@@ -4059,7 +4256,12 @@ runCollectionBtn.addEventListener('click', async () => {
     toast('Добавьте шаги', 'warning');
     return;
   }
-  const invalidStep = activeCollection.steps.find((step) => !prepareRawJsonBody(step));
+  const stepsToRun = activeCollection.steps.filter((step) => step.enabled !== false);
+  if (!stepsToRun.length) {
+    toast('Все шаги отключены для Runner', 'warning');
+    return;
+  }
+  const invalidStep = stepsToRun.find((step) => !prepareRawJsonBody(step));
   if (invalidStep) {
     toast(`Проверьте Body в шаге: ${invalidStep.name || 'без названия'}`, 'error', 6000);
     return;
@@ -4097,7 +4299,7 @@ runCollectionBtn.addEventListener('click', async () => {
   runnerRunActive = true;
   try {
     const result = await window.api.runCollection(
-      activeCollection.steps,
+      stepsToRun,
       items,
       delay,
       activeCollection.name,

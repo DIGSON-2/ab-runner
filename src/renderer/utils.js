@@ -67,6 +67,10 @@ export const MAX_DELAY_MS = 10 * 60 * 1000;
 export const MIN_SCRIPT_TIMEOUT_MS = 1000;
 export const MAX_SCRIPT_TIMEOUT_MS = 10 * 60 * 1000;
 export const DEFAULT_SCRIPT_TIMEOUT_MS = 5000;
+export const MIN_REQUEST_TIMEOUT_MS = 1000;
+export const MAX_REQUEST_TIMEOUT_MS = 60 * 60 * 1000;
+export const DEFAULT_REQUEST_TIMEOUT_MS = 1000000;
+export const MAX_REQUEST_RETRIES = 10;
 
 export function clampInt(value, min, max, fallback) {
   // Пустое поле в UI означает "не задано" — берём fallback, а не 0.
@@ -83,4 +87,12 @@ export function clampDelay(value) {
 
 export function clampScriptTimeout(value, fallback = DEFAULT_SCRIPT_TIMEOUT_MS) {
   return clampInt(value, MIN_SCRIPT_TIMEOUT_MS, MAX_SCRIPT_TIMEOUT_MS, fallback);
+}
+
+export function clampRequestTimeout(value, fallback = DEFAULT_REQUEST_TIMEOUT_MS) {
+  return clampInt(value, MIN_REQUEST_TIMEOUT_MS, MAX_REQUEST_TIMEOUT_MS, fallback);
+}
+
+export function clampRequestRetries(value) {
+  return clampInt(value, 0, MAX_REQUEST_RETRIES, 0);
 }

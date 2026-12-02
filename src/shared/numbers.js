@@ -7,6 +7,10 @@ const MAX_DELAY_MS = 10 * 60 * 1000; // 10 минут между запроса�
 const MIN_SCRIPT_TIMEOUT_MS = 1000;
 const MAX_SCRIPT_TIMEOUT_MS = 10 * 60 * 1000; // 10 минут на script
 const DEFAULT_SCRIPT_TIMEOUT_MS = 5000;
+const MIN_REQUEST_TIMEOUT_MS = 1000;
+const MAX_REQUEST_TIMEOUT_MS = 60 * 60 * 1000; // 1 час на один HTTP-запрос
+const DEFAULT_REQUEST_TIMEOUT_MS = 1000000; // историческое значение для запросов без настройки
+const MAX_REQUEST_RETRIES = 10;
 
 /**
  * Converts a value to an integer clamped to [min, max].
@@ -46,12 +50,37 @@ function clampScriptTimeout(value, fallback = DEFAULT_SCRIPT_TIMEOUT_MS) {
   return clampInt(value, MIN_SCRIPT_TIMEOUT_MS, MAX_SCRIPT_TIMEOUT_MS, fallback);
 }
 
+/**
+ * HTTP request timeout, ms. Empty value keeps the historical default (about 16 минут).
+ * @param {*} value
+ * @param {number} [fallback]
+ * @returns {number}
+ */
+function clampRequestTimeout(value, fallback = DEFAULT_REQUEST_TIMEOUT_MS) {
+  return clampInt(value, MIN_REQUEST_TIMEOUT_MS, MAX_REQUEST_TIMEOUT_MS, fallback);
+}
+
+/**
+ * Number of retries for one request (0..10).
+ * @param {*} value
+ * @returns {number}
+ */
+function clampRequestRetries(value) {
+  return clampInt(value, 0, MAX_REQUEST_RETRIES, 0);
+}
+
 module.exports = {
   MAX_DELAY_MS,
   MIN_SCRIPT_TIMEOUT_MS,
   MAX_SCRIPT_TIMEOUT_MS,
   DEFAULT_SCRIPT_TIMEOUT_MS,
+  MIN_REQUEST_TIMEOUT_MS,
+  MAX_REQUEST_TIMEOUT_MS,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  MAX_REQUEST_RETRIES,
   clampInt,
   clampDelay,
   clampScriptTimeout,
+  clampRequestTimeout,
+  clampRequestRetries,
 };

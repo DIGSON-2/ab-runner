@@ -2,14 +2,22 @@
 const { app, BrowserWindow, ipcMain, dialog, nativeTheme, Menu, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const https = require('https');
 const axios = require('axios');
 const { autoUpdater } = require('electron-updater');
 const { replacePlaceholders } = require('./src/shared/placeholders');
 const { executeScript, classifyScriptResult } = require('./src/shared/scriptRunner');
 const { emptyAppData, normalizeAppData, prepareDataForDisk } = require('./src/shared/appData');
 const { waitForDelay } = require('./src/shared/wait');
-const { clampInt, clampDelay, clampScriptTimeout } = require('./src/shared/numbers');
+const {
+  clampInt,
+  clampDelay,
+  clampScriptTimeout,
+  clampRequestTimeout,
+  clampRequestRetries,
+} = require('./src/shared/numbers');
 const { compareVersions } = require('./src/shared/version');
+const { buildCurlCommand } = require('./src/shared/curlExport');
 const {
   serializeRequestBody,
   buildStepRequestState,
@@ -227,6 +235,8 @@ function buildApplicationMenu() {
     label: 'Помощь',
     submenu: [
       { label: 'Горячие клавиши', click: () => sendToRenderer('show-hotkeys') },
+      { label: 'Проверить обновления', click: () => sendToRenderer('menu-check-updates') },
+      { type: 'separator' },
       {
         label: 'Страница проекта',
         click: () => shell.openExternal('https://github.com/DIGSON-2/ab-runner'),
@@ -999,6 +1009,65 @@ function getAvgTime(requestTimes) {
   return requestTimes.length > 0 ? Math.round(requestTimes.reduce((a, b) => a + b, 0) / requestTimes.length) : 0;
 }
 
+// ================== Request options / retries ==================
+// Настройки шага: таймаут, число повторов и «не проверять SSL».
+function getStepRequestOptions(step) {
+  return {
+    timeout: clampRequestTimeout(step?.timeout),
+    retries: clampRequestRetries(step?.retries),
+    insecure: step?.insecure === true,
+  };
+}
+
+let insecureHttpsAgent = null;
+function getHttpsAgent(insecure) {
+  if (!insecure) return undefined;
+  if (!insecureHttpsAgent) insecureHttpsAgent = new https.Agent({ rejectUnauthorized: false });
+  return insecureHttpsAgent;
+}
+
+function shouldRetryResponse(response) {
+  if (!response) return false;
+  return response.status >= 500 || response.status === 429;
+}
+
+/**
+ * Sends an axios request, repeating it up to `retries` times on network errors,
+ * timeouts, 5xx and 429. Between attempts waits with a growing pause
+ * (also abortable, so "Stop" works during the pause).
+ */
+async function sendRequestWithRetries(config, options = {}) {
+  const retries = clampRequestRetries(options.retries);
+  const attempts = retries + 1;
+  const signal = options.signal;
+  let lastError = null;
+
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    if (signal?.aborted) {
+      const aborted = new Error('canceled');
+      aborted.name = 'CanceledError';
+      throw aborted;
+    }
+
+    try {
+      const response = await axios(config);
+      if (attempt < attempts && shouldRetryResponse(response)) {
+        await waitForDelay(Math.min(5000, 400 * attempt), signal);
+        continue;
+      }
+      return response;
+    } catch (e) {
+      lastError = e;
+      if (e?.name === 'CanceledError' || signal?.aborted) throw e;
+      if (attempt >= attempts) throw e;
+      if (e?.response && !shouldRetryResponse(e.response)) throw e;
+      await waitForDelay(Math.min(5000, 400 * attempt), signal);
+    }
+  }
+
+  throw lastError;
+}
+
 
 async function sendScriptRequest(options, item, env, signal) {
   const requestOptions = options || {};
@@ -1166,15 +1235,20 @@ ipcMain.handle('run-collection', async (event, payload) => {
           requestHeaders = requestState.headers;
           requestMethod = requestState.method;
 
-          let response = await axios({
-            method: requestState.method,
-            url: requestState.url,
-            headers: requestState.headers,
-            data: requestState.body,
-            signal: abortController.signal,
-            timeout: 1000000,
-            validateStatus: () => true,
-          });
+          const requestOptions = getStepRequestOptions(step);
+          let response = await sendRequestWithRetries(
+            {
+              method: requestState.method,
+              url: requestState.url,
+              headers: requestState.headers,
+              data: requestState.body,
+              signal: abortController.signal,
+              timeout: requestOptions.timeout,
+              validateStatus: () => true,
+              httpsAgent: getHttpsAgent(requestOptions.insecure),
+            },
+            { retries: requestOptions.retries, signal: abortController.signal },
+          );
 
           counter++;
           const requestDuration = Date.now() - requestStartTime;
@@ -1349,7 +1423,19 @@ ipcMain.handle('send-single-request', async (event, { step, testData, collection
     currentUrl = requestState.url;
     requestBody = serializeRequestBody(requestState.body);
     requestHeaders = requestState.headers;
-    let response = await axios({ method: requestState.method, url: requestState.url, headers: requestState.headers, data: requestState.body, timeout: 1000000, validateStatus: () => true });
+    const requestOptions = getStepRequestOptions(step);
+    let response = await sendRequestWithRetries(
+      {
+        method: requestState.method,
+        url: requestState.url,
+        headers: requestState.headers,
+        data: requestState.body,
+        timeout: requestOptions.timeout,
+        validateStatus: () => true,
+        httpsAgent: getHttpsAgent(requestOptions.insecure),
+      },
+      { retries: requestOptions.retries },
+    );
 
     const postresponseCode = getScriptCode(step, 'postresponse');
     if (postresponseCode) {
@@ -1401,6 +1487,16 @@ ipcMain.handle('send-single-request', async (event, { step, testData, collection
   }
 });
 
+// Копирование запроса как cURL-команды (для шаринга/отладки).
+ipcMain.handle('build-curl', async (event, payload) => {
+  try {
+    const step = payload?.step;
+    const env = payload?.environment && typeof payload.environment === 'object' ? payload.environment : {};
+    return { success: true, command: buildCurlCommand(step, env) };
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
 ipcMain.handle('run-script-lab', async (event, { code, data, environment, timeout }) => {
   const env = environment || {};
   const logs = [];
