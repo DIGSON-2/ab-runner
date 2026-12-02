@@ -939,19 +939,26 @@ document.addEventListener('mouseup', () => {
     document.body.style.userSelect = '';
   }
 });
+function setSidebarCollapseButton(visible) {
+  const label = visible ? 'Скрыть панель' : 'Показать панель';
+  toggleSidebarBtn.textContent = visible ? '«' : '»';
+  toggleSidebarBtn.title = label;
+  toggleSidebarBtn.setAttribute('aria-label', label);
+}
+
 toggleSidebarBtn.addEventListener('click', () => {
   if (sidebar.style.display === 'none') {
     sidebar.style.display = '';
     resizer.classList.remove('hidden');
     sidebar.style.width = sidebarWidth + 'px';
     sidebarToggleBtn.style.display = 'none';
-    toggleSidebarBtn.textContent = 'Скрыть панель';
+    setSidebarCollapseButton(true);
     toggleSidebarBtn.classList.remove('show');
   } else {
     sidebar.style.display = 'none';
     resizer.classList.add('hidden');
     sidebarToggleBtn.style.display = 'block';
-    toggleSidebarBtn.textContent = 'Показать панель';
+    setSidebarCollapseButton(false);
     toggleSidebarBtn.classList.add('show');
   }
 });
@@ -960,7 +967,7 @@ sidebarToggleBtn.addEventListener('click', () => {
   resizer.classList.remove('hidden');
   sidebar.style.width = sidebarWidth + 'px';
   sidebarToggleBtn.style.display = 'none';
-  toggleSidebarBtn.textContent = '☰ Скрыть панель';
+  setSidebarCollapseButton(true);
 });
 
 // ================== Modals ==================

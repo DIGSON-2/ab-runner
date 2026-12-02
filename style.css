@@ -5583,9 +5583,11 @@ tr.kv-row:hover .kv-remove-btn {
 
 .sidebar-footer .theme-toggle {
   flex: 1;
+  min-width: 0;
   min-height: 30px;
   padding: 0 6px;
   gap: 7px;
+  overflow: hidden;
   background: transparent;
   border: 1px solid transparent;
   border-radius: 6px;
@@ -5613,14 +5615,25 @@ tr.kv-row:hover .kv-remove-btn {
 }
 
 .sidebar-footer .theme-color-indicator {
-  width: 14px;
-  height: 14px;
+  width: 11px;
+  height: 11px;
   border-width: 1px;
 }
 
 .sidebar-footer .theme-label-mini {
   flex: 0 1 auto;
+  min-width: 0;
   font-size: 11px;
+}
+
+#toggleSidebarBtn.sidebar-collapse-btn {
+  flex: 0 0 28px;
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  min-height: 28px;
+  font-size: 17px;
+  line-height: 1;
 }
 
 .sidebar-collapse-btn {
