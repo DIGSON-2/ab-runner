@@ -139,4 +139,29 @@ describe('buildCurlCommand', () => {
     expect(() => buildCurlCommand(null)).not.toThrow();
     expect(buildCurlCommand(undefined)).toContain('curl -X GET');
   });
+
+  test('follows redirects by default and can be disabled', () => {
+    expect(buildCurlCommand(baseStep())).toContain('-L');
+    expect(buildCurlCommand(baseStep({ followRedirects: false }))).not.toContain('-L');
+  });
+
+  test('substitutes path variables', () => {
+    const cmd = buildCurlCommand(baseStep({ url: 'https://x.test/users/:id?x=1', pathParams: { id: 'a b' } }));
+    expect(cmd).toContain("'https://x.test/users/a%20b?x=1'");
+  });
+
+  test('adds proxy and mTLS flags', () => {
+    const cmd = buildCurlCommand(
+      baseStep({
+        proxyUrl: 'http://proxy:8080',
+        clientCertPath: 'C:/certs/client.pem',
+        clientKeyPath: 'C:/certs/client.key',
+        caPath: 'C:/certs/ca.pem',
+      }),
+    );
+    expect(cmd).toContain("--proxy 'http://proxy:8080'");
+    expect(cmd).toContain("--cert 'C:/certs/client.pem'");
+    expect(cmd).toContain("--key 'C:/certs/client.key'");
+    expect(cmd).toContain("--cacert 'C:/certs/ca.pem'");
+  });
 });

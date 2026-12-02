@@ -1,9 +1,13 @@
 // main.js – полная финальная версия со Splash Screen, автообновлениями и всеми типами Auth/Body
-const { app, BrowserWindow, ipcMain, dialog, nativeTheme, Menu, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, nativeTheme, Menu, shell, safeStorage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const https = require('https');
 const axios = require('axios');
+const yaml = require('js-yaml');
+const grpc = require('@grpc/grpc-js');
+const protoLoader = require('@grpc/proto-loader');
+const crypto = require('crypto');
 const { autoUpdater } = require('electron-updater');
 const { replacePlaceholders } = require('./src/shared/placeholders');
 const { executeScript, classifyScriptResult } = require('./src/shared/scriptRunner');
@@ -18,6 +22,13 @@ const {
 } = require('./src/shared/numbers');
 const { compareVersions } = require('./src/shared/version');
 const { buildCurlCommand } = require('./src/shared/curlExport');
+const { storeSetCookies, cookieHeaderForUrl, clearCookieJar } = require('./src/shared/cookies');
+const { parseProxyUrl, hasTlsFiles, buildTlsOptions } = require('./src/shared/network');
+const { mapWithConcurrency } = require('./src/shared/concurrency');
+const { ENC_PREFIX, transformSensitiveFields } = require('./src/shared/secrets');
+const { createFileLogger, formatDiagnosticsReport } = require('./src/shared/diagnostics');
+const { normalizeGrpcTarget, parseGrpcMethod, parseGrpcMetadata, formatGrpcError } = require('./src/shared/grpc');
+const { selectRelease } = require('./src/shared/updates');
 const {
   serializeRequestBody,
   buildStepRequestState,
@@ -104,6 +115,38 @@ let splashWindow;
 const dataPath = path.join(app.getPath('userData'), 'ab-runner-data.json');
 const historyPath = path.join(app.getPath('userData'), 'ab-runner-history.json');
 const oldCollectionsPath = path.join(app.getPath('userData'), 'ab-runner-collections.json');
+
+// Секреты в JSON шифруются через Electron safeStorage (DPAPI на Windows).
+// Если шифрование недоступно (Linux без keyring), значения остаются как есть.
+function encryptSecretValue(value) {
+  if (typeof value !== 'string' || !value || value.startsWith(ENC_PREFIX)) return value;
+  try {
+    if (!safeStorage.isEncryptionAvailable()) return value;
+    return ENC_PREFIX + safeStorage.encryptString(value).toString('base64');
+  } catch {
+    return value;
+  }
+}
+
+function decryptSecretValue(value) {
+  if (typeof value !== 'string' || !value.startsWith(ENC_PREFIX)) return value;
+  try {
+    return safeStorage.decryptString(Buffer.from(value.slice(ENC_PREFIX.length), 'base64'));
+  } catch (e) {
+    console.warn('Cannot decrypt secret:', e.message);
+    return value;
+  }
+}
+
+function protectSensitive(data) {
+  return transformSensitiveFields(data, encryptSecretValue);
+}
+
+function unprotectSensitive(data) {
+  return transformSensitiveFields(data, decryptSecretValue);
+}
+
+const logger = createFileLogger({ dir: path.join(app.getPath('userData'), 'logs') });
 
 let history = [];
 let lastWrittenJson = '';
@@ -236,6 +279,7 @@ function buildApplicationMenu() {
     submenu: [
       { label: 'Горячие клавиши', click: () => sendToRenderer('show-hotkeys') },
       { label: 'Проверить обновления', click: () => sendToRenderer('menu-check-updates') },
+      { label: 'Экспорт диагностики', click: () => sendToRenderer('menu-export-diagnostics') },
       { type: 'separator' },
       {
         label: 'Страница проекта',
@@ -260,8 +304,12 @@ const UPDATE_RETRY_DEFAULT_MS = 10 * 60 * 1000;
 const GITHUB_OWNER = 'DIGSON-2';
 const GITHUB_REPO = 'ab-runner';
 // Переопределение адресов (зеркало GitHub API, корпоративный прокси, тесты).
+const UPDATE_CHANNEL = process.env.AB_RUNNER_CHANNEL === 'beta' ? 'beta' : 'latest';
 const GITHUB_RELEASES_API =
   process.env.AB_RUNNER_RELEASES_API || `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest`;
+const GITHUB_RELEASES_LIST_API =
+  process.env.AB_RUNNER_RELEASES_LIST_API ||
+  `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases?per_page=20`;
 const RELEASES_PAGE =
   process.env.AB_RUNNER_RELEASES_PAGE || `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest`;
 
@@ -313,7 +361,8 @@ function formatUpdaterError(err) {
 // GitHub часто режет по secondary rate limit (429).
 async function fetchLatestReleaseFromApi() {
   try {
-    const response = await axios.get(GITHUB_RELEASES_API, {
+    const endpoint = UPDATE_CHANNEL === 'beta' ? GITHUB_RELEASES_LIST_API : GITHUB_RELEASES_API;
+    const response = await axios.get(endpoint, {
       timeout: 15000,
       validateStatus: () => true,
       headers: {
@@ -325,9 +374,12 @@ async function fetchLatestReleaseFromApi() {
       console.warn('Update API check failed with status', response.status);
       return null;
     }
-    const tag = response.data.tag_name;
+    const release = selectRelease(response.data, UPDATE_CHANNEL);
+
+    if (!release) return null;
+    const tag = release.tag_name;
     if (!tag) return null;
-    const assets = Array.isArray(response.data.assets) ? response.data.assets : [];
+    const assets = Array.isArray(release.assets) ? release.assets : [];
     const installer =
       assets.find((asset) => /setup.*\.exe$/i.test(String(asset?.name || ''))) ||
       assets.find((asset) => /\.exe$/i.test(String(asset?.name || ''))) ||
@@ -335,9 +387,9 @@ async function fetchLatestReleaseFromApi() {
     return {
       version: String(tag).replace(/^v/i, ''),
       tag: String(tag),
-      pageUrl: typeof response.data.html_url === 'string' ? response.data.html_url : RELEASES_PAGE,
+      pageUrl: typeof release.html_url === 'string' ? release.html_url : RELEASES_PAGE,
       downloadUrl: installer && typeof installer.browser_download_url === 'string' ? installer.browser_download_url : null,
-      notes: typeof response.data.body === 'string' ? response.data.body : '',
+      notes: typeof release.body === 'string' ? release.body : '',
     };
   } catch (e) {
     console.warn('Update API check failed:', e.message);
@@ -456,6 +508,7 @@ function initAutoUpdater() {
     return;
   }
 
+  autoUpdater.channel = UPDATE_CHANNEL;
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = true;
   autoUpdater.requestHeaders = {
@@ -483,6 +536,7 @@ function initAutoUpdater() {
   autoUpdater.on('error', (err) => {
     // Печатаем только сообщение: при 429 тело ответа GitHub — это HTML на килобайты.
     console.error('Auto update error:', err?.message || err);
+    logger.error('Auto update error', err?.message || err);
     const message = formatUpdaterError(err);
     sendUpdaterEvent('update-error', { message });
     // Статус «ошибка» не должен затирать уже найденное ручное обновление,
@@ -560,6 +614,117 @@ ipcMain.handle('open-external', async (event, url) => {
 
 ipcMain.handle('get-app-version', () => app.getVersion());
 
+ipcMain.handle('grpc-unary', async (event, payload = {}) => {
+  let client = null;
+  const started = Date.now();
+  try {
+    const protoText = String(payload.protoText || '').trim();
+    if (!protoText) return { success: false, error: 'Загрузите .proto файл' };
+    if (Buffer.byteLength(protoText, 'utf8') > 1024 * 1024) {
+      return { success: false, error: '.proto слишком большой (максимум 1 МБ)' };
+    }
+    const normalized = normalizeGrpcTarget(payload.url);
+    const secure = payload.secure === true || normalized.secure === true;
+    const grpcDir = path.join(app.getPath('userData'), 'grpc');
+    fs.mkdirSync(grpcDir, { recursive: true });
+    const hash = crypto.createHash('sha1').update(protoText, 'utf8').digest('hex');
+    const protoPath = path.join(grpcDir, `${hash}.proto`);
+    if (!fs.existsSync(protoPath)) {
+      await fs.promises.writeFile(protoPath, protoText, 'utf8');
+    }
+    const packageDefinition = protoLoader.loadSync(protoPath, {
+      keepCase: true,
+      longs: String,
+      enums: String,
+      defaults: true,
+      oneofs: true,
+    });
+    const grpcObject = grpc.loadPackageDefinition(packageDefinition);
+    const method = parseGrpcMethod(payload.method, grpcObject);
+    const metadata = new grpc.Metadata();
+    parseGrpcMetadata(payload.metadata).forEach((entry) => metadata.set(entry.key, entry.value));
+    let message = payload.message;
+    if (typeof message === 'string') {
+      const trimmed = message.trim();
+      message = trimmed ? JSON.parse(trimmed) : {};
+    }
+    if (!message || typeof message !== 'object' || Array.isArray(message)) {
+      return { success: false, error: 'JSON-сообщение должно быть объектом' };
+    }
+    const timeout = clampInt(payload.timeout, 1000, 120000, 30000);
+    client = new method.Client(
+      normalized.target,
+      secure ? grpc.credentials.createSsl() : grpc.credentials.createInsecure(),
+    );
+    const response = await new Promise((resolve, reject) => {
+      client[method.methodName](
+        message,
+        metadata,
+        { deadline: new Date(Date.now() + timeout) },
+        (error, value) => (error ? reject(error) : resolve(value)),
+      );
+    });
+    const text = JSON.stringify(
+      response,
+      (key, value) => (Buffer.isBuffer(value) ? value.toString('base64') : value),
+      2,
+    );
+    return { success: true, response: text, timeMs: Date.now() - started };
+  } catch (e) {
+    return { success: false, error: e.message, ...formatGrpcError(e), timeMs: Date.now() - started };
+  } finally {
+    try {
+      client?.close();
+    } catch {
+      /* ignore */
+    }
+  }
+});
+
+ipcMain.handle('parse-openapi-text', async (event, text) => {
+  try {
+    const raw = typeof text === 'string' ? text : String(text ?? '');
+    let data;
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      data = yaml.load(raw);
+    }
+    return { success: true, data };
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('get-diagnostics', () => {
+  const fileSize = (filePath) => {
+    try {
+      return fs.statSync(filePath).size;
+    } catch {
+      return 0;
+    }
+  };
+  const info = {
+    version: app.getVersion(),
+    platform: process.platform,
+    arch: process.arch,
+    electron: process.versions.electron,
+    node: process.versions.node,
+    chrome: process.versions.chrome,
+    userData: app.getPath('userData'),
+    logPath: logger.filePath,
+    dataBytes: fileSize(dataPath),
+    historyBytes: fileSize(historyPath),
+    historyEntries: history.length,
+    collections: dataCache?.collections?.length || 0,
+    environments: dataCache?.environments?.length || 0,
+    updateStatus: lastUpdateStatus?.status || 'idle',
+    updateChannel: UPDATE_CHANNEL,
+  };
+  const logTail = logger.readTail(200);
+  return { success: true, info, logTail, report: formatDiagnosticsReport(info, logTail) };
+});
+
 ipcMain.handle('quit-and-install', () => {
   if (!app.isPackaged) {
     return { success: false, error: 'Auto updates work only in packaged builds' };
@@ -582,6 +747,7 @@ ipcMain.handle('quit-and-install', () => {
 
 // ================== App Lifecycle ==================
 app.whenReady().then(() => {
+  logger.info('App started', { version: app.getVersion(), platform: process.platform, arch: process.arch, electron: process.versions.electron, node: process.versions.node, chrome: process.versions.chrome });
   loadHistory();
   migrateOldData();
   buildApplicationMenu();
@@ -604,6 +770,19 @@ app.on('before-quit', () => {
   if (historyDirty) saveHistorySync();
 });
 
+process.on('uncaughtException', (error) => {
+  logger.error('uncaughtException', error);
+});
+process.on('unhandledRejection', (reason) => {
+  logger.error('unhandledRejection', reason);
+});
+app.on('render-process-gone', (event, webContents, details) => {
+  logger.error('Renderer process gone', details || {});
+});
+app.on('child-process-gone', (event, details) => {
+  logger.error('Child process gone', details || {});
+});
+
 app.on('activate', () => {
   if (BrowserWindow.getAllWindows().length === 0) {
     createSplashWindow();
@@ -624,7 +803,7 @@ function loadHistory() {
     if (fs.existsSync(historyPath)) {
       const raw = fs.readFileSync(historyPath, 'utf8');
       const parsed = JSON.parse(raw);
-      history = Array.isArray(parsed) ? parsed.filter((e) => e && typeof e === 'object') : [];
+      history = Array.isArray(parsed) ? parsed.filter((e) => e && typeof e === 'object').map((entry) => unprotectSensitive(entry)) : [];
       // Trim history to the last entries on load to manage file size
       if (history.length > HISTORY_MAX_ENTRIES) {
         history = history.slice(0, HISTORY_MAX_ENTRIES);
@@ -638,7 +817,7 @@ function loadHistory() {
 // немедленно (выход из приложения, очистка истории).
 function saveHistorySync() {
   try {
-    fs.writeFileSync(historyPath, JSON.stringify(history, null, 2), 'utf8');
+    fs.writeFileSync(historyPath, JSON.stringify(protectSensitive(history), null, 2), 'utf8');
     historyDirty = false;
   } catch (e) { console.error('Ошибка сохранения истории:', e); }
 }
@@ -652,7 +831,7 @@ async function flushHistory() {
     if (!historyDirty) return;
   }
   historyDirty = false;
-  const payload = JSON.stringify(history, null, 2);
+  const payload = JSON.stringify(protectSensitive(history), null, 2);
   historyWriteInFlight = (async () => {
     const tmpPath = `${historyPath}.${process.pid}.tmp`;
     try {
@@ -804,7 +983,7 @@ function migrateOldData() {
 function readData() {
   try {
     const raw = fs.readFileSync(dataPath, 'utf8');
-    const d = normalizeAppData(JSON.parse(raw));
+    const d = normalizeAppData(unprotectSensitive(JSON.parse(raw)));
     if (raw && raw.length > 100) lastWrittenJson = raw;
     dataCache = d;
     return d;
@@ -831,7 +1010,7 @@ async function writeData(data) {
   const stored = prepareDataForDisk(data, {
     recentCollections: dataCache && Array.isArray(dataCache.recentCollections) ? dataCache.recentCollections : undefined,
   });
-  const json = JSON.stringify(stored, null, 2);
+  const json = JSON.stringify(protectSensitive(stored), null, 2);
 
   // Пустое рабочее пространство — это законное действие пользователя
   // (удалил все коллекции). Не блокируем его, но обязательно сохраняем
@@ -1009,6 +1188,9 @@ function getAvgTime(requestTimes) {
   return requestTimes.length > 0 ? Math.round(requestTimes.reduce((a, b) => a + b, 0) / requestTimes.length) : 0;
 }
 
+// Cookies живут только в памяти процесса: после перезапуска сессия чистая.
+const sessionCookieJar = [];
+
 // ================== Request options / retries ==================
 // Настройки шага: таймаут, число повторов и «не проверять SSL».
 function getStepRequestOptions(step) {
@@ -1016,19 +1198,79 @@ function getStepRequestOptions(step) {
     timeout: clampRequestTimeout(step?.timeout),
     retries: clampRequestRetries(step?.retries),
     insecure: step?.insecure === true,
+    followRedirects: step?.followRedirects !== false,
   };
 }
 
-let insecureHttpsAgent = null;
-function getHttpsAgent(insecure) {
-  if (!insecure) return undefined;
-  if (!insecureHttpsAgent) insecureHttpsAgent = new https.Agent({ rejectUnauthorized: false });
-  return insecureHttpsAgent;
+const httpsAgentCache = new Map();
+
+function fileStamp(filePath) {
+  try {
+    const stat = fs.statSync(filePath);
+    return `${stat.size}:${stat.mtimeMs}`;
+  } catch {
+    return 'missing';
+  }
+}
+
+function getHttpsAgentForStep(step) {
+  const insecure = step?.insecure === true;
+  if (!insecure && !hasTlsFiles(step)) return undefined;
+  const certPath = step?.clientCertPath || '';
+  const keyPath = step?.clientKeyPath || '';
+  const caPath = step?.caPath || '';
+  const cacheKey = [insecure, certPath, keyPath, caPath]
+    .map((value) => (value === true || value === false ? String(value) : `${value}|${value ? fileStamp(value) : ''}`))
+    .join('::');
+  if (httpsAgentCache.has(cacheKey)) return httpsAgentCache.get(cacheKey);
+
+  const readFile = (filePath, label) => {
+    if (!filePath) return undefined;
+    try {
+      return fs.readFileSync(filePath);
+    } catch (e) {
+      throw new Error(`Не удалось прочитать ${label}: ${e.message}`);
+    }
+  };
+
+  const agent = new https.Agent(
+    buildTlsOptions(step, {
+      cert: readFile(certPath, 'клиентский сертификат'),
+      key: readFile(keyPath, 'ключ клиента'),
+      ca: readFile(caPath, 'CA-сертификат'),
+    }),
+  );
+  httpsAgentCache.set(cacheKey, agent);
+  return agent;
+}
+
+function getStepNetworkOptions(step) {
+  return {
+    httpsAgent: getHttpsAgentForStep(step),
+    proxy: parseProxyUrl(step?.proxyUrl),
+  };
 }
 
 function shouldRetryResponse(response) {
   if (!response) return false;
   return response.status >= 500 || response.status === 429;
+}
+
+// Дополнительные сведения для просмотра ответа: финальный URL после редиректов,
+// их количество и размер тела в байтах.
+function getResponseMeta(response) {
+  const redirectable = response?.request?._redirectable;
+  const finalUrl = response?.request?.res?.responseUrl || redirectable?._currentUrl || response?.config?.url || '';
+  const redirectCount = Number(redirectable?._redirectCount) || 0;
+  let sizeBytes = 0;
+  try {
+    const data = response?.data;
+    const text = typeof data === 'string' ? data : JSON.stringify(data ?? '');
+    sizeBytes = Buffer.byteLength(text || '', 'utf8');
+  } catch {
+    sizeBytes = 0;
+  }
+  return { finalUrl, redirectCount, sizeBytes };
 }
 
 /**
@@ -1050,7 +1292,14 @@ async function sendRequestWithRetries(config, options = {}) {
     }
 
     try {
-      const response = await axios(config);
+      const headers = { ...(config.headers || {}) };
+      const existingCookie = headers.Cookie || headers.cookie;
+      if (headers.cookie) delete headers.cookie;
+      const cookieHeader = cookieHeaderForUrl(sessionCookieJar, config.url, existingCookie || '');
+      if (cookieHeader) headers.Cookie = cookieHeader;
+      const requestConfig = { ...config, headers };
+      const response = await axios(requestConfig);
+      storeSetCookies(sessionCookieJar, response.headers, config.url);
       if (attempt < attempts && shouldRetryResponse(response)) {
         await waitForDelay(Math.min(5000, 400 * attempt), signal);
         continue;
@@ -1058,6 +1307,7 @@ async function sendRequestWithRetries(config, options = {}) {
       return response;
     } catch (e) {
       lastError = e;
+      if (e?.response) storeSetCookies(sessionCookieJar, e.response.headers, config.url);
       if (e?.name === 'CanceledError' || signal?.aborted) throw e;
       if (attempt >= attempts) throw e;
       if (e?.response && !shouldRetryResponse(e.response)) throw e;
@@ -1080,6 +1330,11 @@ async function sendScriptRequest(options, item, env, signal) {
     headers[key] = replacePlaceholders(headers[key], item, env);
   });
 
+  const existingCookie = headers.Cookie || headers.cookie;
+  if (headers.cookie) delete headers.cookie;
+  const cookieHeader = cookieHeaderForUrl(sessionCookieJar, url, existingCookie || '');
+  if (cookieHeader) headers.Cookie = cookieHeader;
+
   try {
     const res = await axios({
       method,
@@ -1089,9 +1344,11 @@ async function sendScriptRequest(options, item, env, signal) {
       timeout: requestOptions.timeout || 1000000,
       signal,
     });
+    storeSetCookies(sessionCookieJar, res.headers, url);
     return { status: res.status, statusText: res.statusText, headers: res.headers, data: res.data };
   } catch (err) {
     if (err.response) {
+      storeSetCookies(sessionCookieJar, err.response.headers, url);
       return {
         status: err.response.status,
         statusText: err.response.statusText,
@@ -1128,7 +1385,7 @@ function getScriptCode(step, type) {
 }
 
 ipcMain.handle('run-collection', async (event, payload) => {
-  const { steps, items, delay, collectionName, environment, collectionId } = payload || {};
+  const { steps, items, delay, collectionName, environment, collectionId, options } = payload || {};
   if (!Array.isArray(items)) return { success: false, error: 'Данные должны быть массивом' };
   if (!Array.isArray(steps) || steps.length === 0) return { success: false, error: 'В коллекции нет шагов' };
   if (typeof collectionName !== 'string') return { success: false, error: 'Не указано имя коллекции' };
@@ -1144,9 +1401,193 @@ ipcMain.handle('run-collection', async (event, payload) => {
   const totalRequests = items.length * steps.length;
   const startTime = Date.now();
   const requestTimes = [];
+  const concurrency = clampInt(options?.concurrency, 1, 10, 1);
+  const stopOnError = options?.stopOnError === true;
+  const hasScripts = steps.some(
+    (step) => Boolean(getScriptCode(step, 'prerequest') || getScriptCode(step, 'postresponse')),
+  );
+  const useParallel = concurrency > 1 && !hasScripts;
+  let startedCounter = 0;
 
   try {
-    for (let i = 0; i < items.length; i++) {
+    if (useParallel) {
+      const tasks = [];
+      for (let i = 0; i < items.length; i++) {
+        for (let j = 0; j < steps.length; j++) tasks.push({ i, j });
+      }
+      const parallelResult = await mapWithConcurrency(
+        tasks,
+        concurrency,
+        async ({ i, j }) => {
+          if (currentRun?.cancelled || abortController.signal.aborted) return { success: true };
+          const item = items[i];
+          const step = steps[j];
+          const stepName = step.name || `Step ${j + 1}`;
+          if (delayMs > 0) {
+            await waitForDelay(delayMs, abortController.signal);
+            if (currentRun?.cancelled || abortController.signal.aborted) return { success: true };
+          }
+          const requestStartTime = Date.now();
+          const requestNumber = ++startedCounter;
+          let requestBody = null;
+          let requestHeaders = {};
+          let currentUrl = '';
+          try {
+            const requestState = buildStepRequestState(step, item, env);
+            applyRequestStatePlaceholders(requestState, item, env);
+            currentUrl = requestState.url;
+            requestBody = serializeRequestBody(requestState.body);
+            requestHeaders = requestState.headers;
+            const requestOptions = getStepRequestOptions(step);
+            const networkOptions = getStepNetworkOptions(step);
+            const networkStartedAt = Date.now();
+            const response = await sendRequestWithRetries(
+              {
+                method: requestState.method,
+                url: requestState.url,
+                headers: requestState.headers,
+                data: requestState.body,
+                signal: abortController.signal,
+                timeout: requestOptions.timeout,
+                maxRedirects: requestOptions.followRedirects ? 21 : 0,
+                validateStatus: () => true,
+                httpsAgent: networkOptions.httpsAgent,
+                proxy: networkOptions.proxy,
+              },
+              { retries: requestOptions.retries, signal: abortController.signal },
+            );
+            const networkDuration = Date.now() - networkStartedAt;
+            const responseMeta = getResponseMeta(response);
+            const requestDuration = Date.now() - requestStartTime;
+            counter += 1;
+            requestTimes.push(requestDuration);
+            const requestSuccess = response.status >= 200 && response.status < 400;
+            addToHistory({
+              timestamp: new Date().toISOString(),
+              collection: collectionName,
+              type: 'collection',
+              item: JSON.stringify(item),
+              stepName,
+              url: currentUrl,
+              method: requestState.method,
+              status: response.status,
+              success: requestSuccess,
+              error: requestSuccess ? null : response.statusText,
+              responseData: response.data,
+              responseHeaders: response.headers,
+              requestBody,
+              requestHeaders,
+              durationMs: requestDuration,
+              networkDurationMs: networkDuration,
+              sizeBytes: getResponseMeta({ data: response.data }).sizeBytes,
+              finalUrl: responseMeta.finalUrl,
+              redirectCount: responseMeta.redirectCount,
+              responseTests: [],
+            });
+            const avgTime = getAvgTime(requestTimes);
+            sendToRenderer('progress', {
+              itemIndex: i,
+              stepIndex: j,
+              item: JSON.stringify(item),
+              stepName,
+              success: requestSuccess,
+              status: response.status,
+              error: requestSuccess ? null : response.statusText,
+              requestBody,
+              requestHeaders,
+              environment: env,
+              requestNumber,
+              totalRequests,
+              requestDuration,
+              elapsedMs: Date.now() - startTime,
+              etaMs: (totalRequests - counter) * avgTime,
+              avgRequestTime: avgTime,
+              response: {
+                status: response.status,
+                statusText: response.statusText,
+                headers: response.headers,
+                data: response.data,
+                url: currentUrl,
+                finalUrl: responseMeta.finalUrl,
+                redirectCount: responseMeta.redirectCount,
+                sizeBytes: getResponseMeta({ data: response.data }).sizeBytes,
+                durationMs: networkDuration,
+                tests: [],
+              },
+            });
+            return { success: requestSuccess };
+          } catch (e) {
+            if (e.name === 'CanceledError' || abortController.signal.aborted) return { success: true };
+            counter += 1;
+            const requestDuration = Date.now() - requestStartTime;
+            requestTimes.push(requestDuration);
+            const status = e.response ? e.response.status : e.message;
+            const errorMeta = e.response ? getResponseMeta(e.response) : { finalUrl: '', redirectCount: 0, sizeBytes: 0 };
+            addToHistory({
+              timestamp: new Date().toISOString(),
+              collection: collectionName,
+              type: 'collection',
+              item: JSON.stringify(item),
+              stepName,
+              url: currentUrl,
+              method: step.method,
+              status,
+              success: false,
+              error: e.message,
+              responseData: e.response?.data,
+              responseHeaders: e.response?.headers,
+              requestBody,
+              requestHeaders,
+              durationMs: requestDuration,
+              networkDurationMs: 0,
+              sizeBytes: errorMeta.sizeBytes,
+              finalUrl: errorMeta.finalUrl,
+              redirectCount: errorMeta.redirectCount,
+              responseTests: [],
+            });
+            const avgTime = getAvgTime(requestTimes);
+            sendToRenderer('progress', {
+              itemIndex: i,
+              stepIndex: j,
+              item: JSON.stringify(item),
+              stepName,
+              success: false,
+              status,
+              error: e.message,
+              requestBody,
+              requestHeaders,
+              environment: env,
+              requestNumber,
+              totalRequests,
+              requestDuration,
+              elapsedMs: Date.now() - startTime,
+              etaMs: (totalRequests - counter) * avgTime,
+              avgRequestTime: avgTime,
+              response: e.response
+                ? {
+                    status: e.response.status,
+                    statusText: e.response.statusText,
+                    headers: e.response.headers,
+                    data: e.response.data,
+                    url: currentUrl,
+                    finalUrl: errorMeta.finalUrl,
+                    redirectCount: errorMeta.redirectCount,
+                    sizeBytes: errorMeta.sizeBytes,
+                    durationMs: 0,
+                    tests: [],
+                  }
+                : null,
+            });
+            return { success: false };
+          }
+        },
+        { stopOnError, signal: abortController.signal },
+      );
+      if (parallelResult.stopped && stopOnError && !abortController.signal.aborted) {
+        abortReason = 'Stop on error';
+      }
+    } else {
+      for (let i = 0; i < items.length; i++) {
       if (currentRun?.cancelled) break;
       const item = items[i];
       for (let j = 0; j < steps.length; j++) {
@@ -1157,6 +1598,8 @@ ipcMain.handle('run-collection', async (event, payload) => {
         let currentUrl = replacePlaceholders(step.url, item, env);
         const requestNumber = counter + 1;
         const requestStartTime = Date.now();
+        let networkStartedAt = 0;
+        let scriptTests = [];
         let requestBody = null;
         let requestHeaders = {};
         let requestMethod = step.method;
@@ -1185,6 +1628,7 @@ ipcMain.handle('run-collection', async (event, payload) => {
               },
               clampScriptTimeout(step.scripts?.prerequest?.timeout)
             );
+            if (Array.isArray(scriptResult.tests)) scriptTests.push(...scriptResult.tests);
 
             const scriptOutcome = classifyScriptResult(scriptResult);
             // pm.abort() возвращает success:false + abortCollection:true, поэтому
@@ -1236,6 +1680,8 @@ ipcMain.handle('run-collection', async (event, payload) => {
           requestMethod = requestState.method;
 
           const requestOptions = getStepRequestOptions(step);
+          const networkOptions = getStepNetworkOptions(step);
+          networkStartedAt = Date.now();
           let response = await sendRequestWithRetries(
             {
               method: requestState.method,
@@ -1244,11 +1690,15 @@ ipcMain.handle('run-collection', async (event, payload) => {
               data: requestState.body,
               signal: abortController.signal,
               timeout: requestOptions.timeout,
+              maxRedirects: requestOptions.followRedirects ? 21 : 0,
               validateStatus: () => true,
-              httpsAgent: getHttpsAgent(requestOptions.insecure),
+              httpsAgent: networkOptions.httpsAgent,
+              proxy: networkOptions.proxy,
             },
             { retries: requestOptions.retries, signal: abortController.signal },
           );
+          const networkDuration = Date.now() - networkStartedAt;
+          const networkMeta = getResponseMeta(response);
 
           counter++;
           const requestDuration = Date.now() - requestStartTime;
@@ -1270,6 +1720,7 @@ ipcMain.handle('run-collection', async (event, payload) => {
                 },
                 clampScriptTimeout(step.scripts?.postresponse?.timeout)
               );
+              if (Array.isArray(scriptResult.tests)) scriptTests.push(...scriptResult.tests);
 
               if (!scriptResult.success) {
                 console.error('Post-response script error:', scriptResult.error);
@@ -1290,10 +1741,14 @@ ipcMain.handle('run-collection', async (event, payload) => {
           }
 
           const requestSuccess = response.status >= 200 && response.status < 400;
-          addToHistory({ timestamp: new Date().toISOString(), collection: collectionName, type: 'collection', item: JSON.stringify(item), stepName, url: currentUrl, method: requestState.method, status: response.status, success: requestSuccess, error: requestSuccess ? null : response.statusText, responseData: response.data, responseHeaders: response.headers, requestBody, requestHeaders: requestState.headers });
+          addToHistory({ timestamp: new Date().toISOString(), collection: collectionName, type: 'collection', item: JSON.stringify(item), stepName, url: currentUrl, method: requestState.method, status: response.status, success: requestSuccess, error: requestSuccess ? null : response.statusText, responseData: response.data, responseHeaders: response.headers, requestBody, requestHeaders: requestState.headers, durationMs: requestDuration, networkDurationMs: networkDuration, sizeBytes: getResponseMeta({ data: response.data }).sizeBytes, finalUrl: networkMeta.finalUrl, redirectCount: networkMeta.redirectCount, responseTests: scriptTests });
 
           const avgTime = getAvgTime(requestTimes);
-          sendToRenderer('progress', { itemIndex: i, stepIndex: j, item: JSON.stringify(item), stepName, success: requestSuccess, status: response.status, error: requestSuccess ? null : response.statusText, requestBody, requestHeaders, environment: stepEnv, requestNumber, totalRequests, requestDuration, elapsedMs: Date.now() - startTime, etaMs: (totalRequests - counter) * avgTime, avgRequestTime: avgTime, response: { status: response.status, statusText: response.statusText, headers: response.headers, data: response.data, url: currentUrl } });
+          sendToRenderer('progress', { itemIndex: i, stepIndex: j, item: JSON.stringify(item), stepName, success: requestSuccess, status: response.status, error: requestSuccess ? null : response.statusText, requestBody, requestHeaders, environment: stepEnv, requestNumber, totalRequests, requestDuration, elapsedMs: Date.now() - startTime, etaMs: (totalRequests - counter) * avgTime, avgRequestTime: avgTime, response: { status: response.status, statusText: response.statusText, headers: response.headers, data: response.data, url: currentUrl, finalUrl: networkMeta.finalUrl, redirectCount: networkMeta.redirectCount, sizeBytes: getResponseMeta({ data: response.data }).sizeBytes, durationMs: networkDuration, tests: scriptTests } });
+          if (!requestSuccess && stopOnError) {
+            abortReason = 'Stop on error';
+            break;
+          }
         } catch (e) {
           if (e.name === 'CanceledError' || e.message === 'canceled') break;
           counter++;
@@ -1301,10 +1756,15 @@ ipcMain.handle('run-collection', async (event, payload) => {
           requestTimes.push(requestDuration);
           const status = e.response ? e.response.status : e.message;
 
-          addToHistory({ timestamp: new Date().toISOString(), collection: collectionName, type: 'collection', item: JSON.stringify(item), stepName, url: currentUrl, method: requestMethod, status, success: false, error: e.message, responseData: e.response?.data, responseHeaders: e.response?.headers, requestBody, requestHeaders });
+          const errorMeta = e.response ? getResponseMeta(e.response) : { finalUrl: '', redirectCount: 0, sizeBytes: 0 };
+          addToHistory({ timestamp: new Date().toISOString(), collection: collectionName, type: 'collection', item: JSON.stringify(item), stepName, url: currentUrl, method: requestMethod, status, success: false, error: e.message, responseData: e.response?.data, responseHeaders: e.response?.headers, requestBody, requestHeaders, durationMs: requestDuration, networkDurationMs: networkStartedAt ? Date.now() - networkStartedAt : 0, sizeBytes: errorMeta.sizeBytes, finalUrl: errorMeta.finalUrl, redirectCount: errorMeta.redirectCount });
 
           const avgTime = getAvgTime(requestTimes);
-          sendToRenderer('progress', { itemIndex: i, stepIndex: j, item: JSON.stringify(item), stepName, success: false, status, error: e.message, requestBody, requestHeaders, environment: stepEnv || env, requestNumber, totalRequests, requestDuration, elapsedMs: Date.now() - startTime, etaMs: (totalRequests - counter) * avgTime, avgRequestTime: avgTime, response: e.response ? { status: e.response.status, statusText: e.response.statusText, headers: e.response.headers, data: e.response.data, url: currentUrl } : null });
+          sendToRenderer('progress', { itemIndex: i, stepIndex: j, item: JSON.stringify(item), stepName, success: false, status, error: e.message, requestBody, requestHeaders, environment: stepEnv || env, requestNumber, totalRequests, requestDuration, elapsedMs: Date.now() - startTime, etaMs: (totalRequests - counter) * avgTime, avgRequestTime: avgTime, response: e.response ? { status: e.response.status, statusText: e.response.statusText, headers: e.response.headers, data: e.response.data, url: currentUrl, finalUrl: errorMeta.finalUrl, redirectCount: errorMeta.redirectCount, sizeBytes: errorMeta.sizeBytes, durationMs: networkStartedAt ? Date.now() - networkStartedAt : 0 } : null });
+          if (stopOnError) {
+            abortReason = 'Stop on error';
+            break;
+          }
         }
 
         if (delayMs > 0) {
@@ -1313,6 +1773,7 @@ ipcMain.handle('run-collection', async (event, payload) => {
         }
       }
       if (abortReason) break;
+    }
     }
   } finally {
     wasCancelled = currentRun?.cancelled || false;
@@ -1376,6 +1837,8 @@ ipcMain.handle('clear-history-filtered', async (event, filters) => {
 // ================== Single Request ==================
 ipcMain.handle('send-single-request', async (event, { step, testData, collectionName, collectionId, environment, collectionSteps }) => {
   const env = environment || {};
+  let networkStartedAt = 0;
+  let scriptTests = [];
   try {
     const item = testData ? JSON.parse(testData) : {};
     const prerequestCode = getScriptCode(step, 'prerequest');
@@ -1398,10 +1861,11 @@ ipcMain.handle('send-single-request', async (event, { step, testData, collection
         },
         clampScriptTimeout(step.scripts?.prerequest?.timeout)
       );
+      if (Array.isArray(scriptResult.tests)) scriptTests.push(...scriptResult.tests);
 
       if (!scriptResult.success) {
         if (scriptResult.abortCollection) throw new Error(`Aborted: ${scriptResult.error}`);
-        const errorResult = { success: false, status: 0, statusText: `Pre-request script error: ${scriptResult.error}`, headers: {}, data: null, url: currentUrl, requestBody, requestHeaders, environment: env };
+        const errorResult = { success: false, status: 0, statusText: `Pre-request script error: ${scriptResult.error}`, headers: {}, data: null, url: currentUrl, requestBody, requestHeaders, tests: scriptTests, environment: env };
         addToHistory({ timestamp: new Date().toISOString(), collection: collectionName || '', type: 'single', item: testData || '{}', stepName: step.name || 'Single request', url: currentUrl, method: requestState.method, status: 0, success: false, error: errorResult.statusText, responseData: null, responseHeaders: {}, requestBody, requestHeaders });
         updateRecentCollection(collectionId, 'executed');
         return errorResult;
@@ -1410,9 +1874,9 @@ ipcMain.handle('send-single-request', async (event, { step, testData, collection
       if (scriptResult.skipRequest) {
         requestBody = serializeRequestBody(requestState.body);
         requestHeaders = requestState.headers;
-        addToHistory({ timestamp: new Date().toISOString(), collection: collectionName || '', type: 'single', item: testData || '{}', stepName: step.name || 'Single request', url: currentUrl, method: requestState.method, status: 0, success: true, responseData: { skipped: true }, responseHeaders: {}, requestBody, requestHeaders: requestState.headers });
+        addToHistory({ timestamp: new Date().toISOString(), collection: collectionName || '', type: 'single', item: testData || '{}', stepName: step.name || 'Single request', url: currentUrl, method: requestState.method, status: 0, success: true, responseData: { skipped: true }, responseHeaders: {}, requestBody, requestHeaders: requestState.headers, responseTests: scriptTests });
         updateRecentCollection(collectionId, 'executed');
-        return { success: true, status: 0, statusText: 'Skipped', headers: {}, data: { skipped: true }, url: currentUrl, requestBody, requestHeaders: requestState.headers, environment: env };
+        return { success: true, status: 0, statusText: 'Skipped', headers: {}, data: { skipped: true }, url: currentUrl, requestBody, requestHeaders: requestState.headers, tests: scriptTests, environment: env };
       }
 
       if (scriptResult.env) Object.assign(env, scriptResult.env);
@@ -1423,7 +1887,9 @@ ipcMain.handle('send-single-request', async (event, { step, testData, collection
     currentUrl = requestState.url;
     requestBody = serializeRequestBody(requestState.body);
     requestHeaders = requestState.headers;
+    networkStartedAt = Date.now();
     const requestOptions = getStepRequestOptions(step);
+    const networkOptions = getStepNetworkOptions(step);
     let response = await sendRequestWithRetries(
       {
         method: requestState.method,
@@ -1431,11 +1897,15 @@ ipcMain.handle('send-single-request', async (event, { step, testData, collection
         headers: requestState.headers,
         data: requestState.body,
         timeout: requestOptions.timeout,
+        maxRedirects: requestOptions.followRedirects ? 21 : 0,
         validateStatus: () => true,
-        httpsAgent: getHttpsAgent(requestOptions.insecure),
+        httpsAgent: networkOptions.httpsAgent,
+        proxy: networkOptions.proxy,
       },
       { retries: requestOptions.retries },
     );
+    const networkDuration = Date.now() - networkStartedAt;
+    const networkMeta = getResponseMeta(response);
 
     const postresponseCode = getScriptCode(step, 'postresponse');
     if (postresponseCode) {
@@ -1452,7 +1922,7 @@ ipcMain.handle('send-single-request', async (event, { step, testData, collection
           },
           clampScriptTimeout(step.scripts?.postresponse?.timeout)
         );
-
+        if (Array.isArray(scriptResult.tests)) scriptTests.push(...scriptResult.tests);
         if (!scriptResult.success) console.error('Post-response script error:', scriptResult.error);
         else if (scriptResult.result && typeof scriptResult.result.status !== 'undefined') {
           response = {
@@ -1471,13 +1941,14 @@ ipcMain.handle('send-single-request', async (event, { step, testData, collection
     }
 
     const requestSuccess = response.status >= 200 && response.status < 400;
-    addToHistory({ timestamp: new Date().toISOString(), collection: collectionName || '', type: 'single', item: testData || '{}', stepName: step.name || 'Single request', url: currentUrl, method: requestState.method, status: response.status, success: requestSuccess, error: requestSuccess ? null : response.statusText, responseData: response.data, responseHeaders: response.headers, requestBody, requestHeaders: requestState.headers });
+    addToHistory({ timestamp: new Date().toISOString(), collection: collectionName || '', type: 'single', item: testData || '{}', stepName: step.name || 'Single request', url: currentUrl, method: requestState.method, status: response.status, success: requestSuccess, error: requestSuccess ? null : response.statusText, responseData: response.data, responseHeaders: response.headers, requestBody, requestHeaders: requestState.headers, responseTests: scriptTests });
 
     updateRecentCollection(collectionId, 'executed');
 
-    return { success: requestSuccess, status: response.status, statusText: response.statusText, headers: response.headers, data: response.data, url: currentUrl, requestBody, requestHeaders: requestState.headers, environment: env };
+    return { success: requestSuccess, status: response.status, statusText: response.statusText, headers: response.headers, data: response.data, url: currentUrl, finalUrl: networkMeta.finalUrl, redirectCount: networkMeta.redirectCount, sizeBytes: getResponseMeta({ data: response.data }).sizeBytes, durationMs: networkDuration, requestBody, requestHeaders: requestState.headers, tests: scriptTests, environment: env };
   } catch (e) {
-    const err = e.response ? { success: false, status: e.response.status, statusText: e.response.statusText, headers: e.response.headers, data: e.response.data, url: e.config?.url || '', requestBody: e.config?.data || null, requestHeaders: e.config?.headers || {}, environment: env } : { success: false, status: 0, statusText: e.message, headers: {}, data: null, url: '', requestBody: null, requestHeaders: {}, environment: env };
+    const errorMeta = e.response ? getResponseMeta(e.response) : { finalUrl: '', redirectCount: 0, sizeBytes: 0 };
+    const err = e.response ? { success: false, status: e.response.status, statusText: e.response.statusText, headers: e.response.headers, data: e.response.data, url: e.config?.url || '', finalUrl: errorMeta.finalUrl, redirectCount: errorMeta.redirectCount, sizeBytes: errorMeta.sizeBytes, durationMs: Date.now() - networkStartedAt, requestBody: e.config?.data || null, requestHeaders: e.config?.headers || {}, environment: env } : { success: false, status: 0, statusText: e.message, headers: {}, data: null, url: '', durationMs: Date.now() - networkStartedAt, requestBody: null, requestHeaders: {}, tests: scriptTests, environment: env };
 
     addToHistory({ timestamp: new Date().toISOString(), collection: collectionName || '', type: 'single', item: testData || '{}', stepName: step.name || 'Single request', url: err.url, method: step.method, status: err.status, success: false, error: e.message, responseData: err.data, responseHeaders: err.headers, requestBody: err.requestBody, requestHeaders: err.requestHeaders });
 
@@ -1488,6 +1959,9 @@ ipcMain.handle('send-single-request', async (event, { step, testData, collection
 });
 
 // Копирование запроса как cURL-команды (для шаринга/отладки).
+// Очистка сессионных cookies (они не пишутся на диск).
+ipcMain.handle('clear-cookies', () => ({ success: true, count: clearCookieJar(sessionCookieJar) }));
+
 ipcMain.handle('build-curl', async (event, payload) => {
   try {
     const step = payload?.step;
@@ -1543,6 +2017,31 @@ ipcMain.handle('save-file-dialog', async (event, content, defaultName = 'data.js
   const { filePath } = await dialog.showSaveDialog(mainWindow, { title: 'Сохранить JSON-файл', defaultPath: defaultName, filters: [{ name: 'JSON Files', extensions: ['json'] }] });
   if (filePath) { fs.writeFileSync(filePath, content, 'utf8'); return { success: true, filePath }; }
   return { success: false };
+});
+
+// Сохранение тела ответа: расширение и фильтр выбираются по имени файла.
+ipcMain.handle('save-response-file', async (event, payload = {}) => {
+  try {
+    const content = typeof payload.content === 'string' ? payload.content : String(payload.content ?? '');
+    const defaultName = payload.defaultName || 'response.txt';
+    const ext = path.extname(defaultName).slice(1).toLowerCase();
+    const filters =
+      ext === 'json'
+        ? [{ name: 'JSON', extensions: ['json'] }]
+        : ext === 'html'
+          ? [{ name: 'HTML', extensions: ['html', 'htm'] }]
+          : ext === 'xml'
+            ? [{ name: 'XML', extensions: ['xml'] }]
+            : ext === 'csv'
+              ? [{ name: 'CSV', extensions: ['csv'] }]
+              : [{ name: 'Текст', extensions: ['txt', 'log'] }, { name: 'Все файлы', extensions: ['*'] }];
+    const { filePath } = await dialog.showSaveDialog(mainWindow, { title: 'Сохранить ответ', defaultPath: defaultName, filters });
+    if (!filePath) return { success: false };
+    fs.writeFileSync(filePath, content, 'utf8');
+    return { success: true, filePath };
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
 });
 
 // ================== Postman Import ==================

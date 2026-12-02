@@ -1,6 +1,6 @@
 {
   "name": "ab-runner",
-  "version": "1.1.20",
+  "version": "1.1.21",
   "author": "DIGSON-2 <andranikbaldryan55@gmail.com>",
   "description": "AB Runner – настольное приложение для автоматизированной отправки HTTP-запросов с подстановкой данных из JSON-файлов.",
   "main": "main.js",
@@ -16,7 +16,10 @@
     "build:win": "electron-builder --win",
     "build:linux": "electron-builder --linux",
     "build:mac": "electron-builder --mac",
-    "release": "electron-builder --win --publish always"
+    "release": "electron-builder --win --publish always",
+    "build:portable": "electron-builder --win portable",
+    "release:beta": "electron-builder --win --publish always -c.publish.channel=beta -c.publish.releaseType=prerelease",
+    "winget:generate": "node scripts/generate-winget.js"
   },
   "repository": {
     "type": "git",
@@ -46,7 +49,20 @@
       "node_modules/**/*"
     ],
     "win": {
-      "target": "nsis",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
       "icon": "assets/icon.ico"
     },
     "linux": {
@@ -66,16 +82,23 @@
       "allowToChangeInstallationDirectory": true,
       "installerIcon": "assets/icon.ico",
       "uninstallerIcon": "assets/icon.ico",
-      "installerHeaderIcon": "assets/icon.ico"
+      "installerHeaderIcon": "assets/icon.ico",
+      "artifactName": "AB-Runner-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "AB-Runner-Portable-${version}.${ext}"
     }
   },
   "keywords": [],
   "license": "ISC",
   "dependencies": {
+    "@grpc/grpc-js": "^1.14.7",
+    "@grpc/proto-loader": "^0.8.1",
     "axios": "^1.16.1",
     "codemirror": "^5.65.18",
     "electron-updater": "^6.8.3",
-    "form-data": "^4.0.6"
+    "form-data": "^4.0.6",
+    "js-yaml": "^4.3.2"
   },
   "devDependencies": {
     "@babel/core": "^7.28.4",

@@ -1,4 +1,4 @@
-﻿param(
+param(
     [ValidateSet("patch", "minor", "major")]
     [string]$BumpType = "patch"
 )
@@ -81,23 +81,35 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-# Ищем собранные файлы
-$exeFile = Get-ChildItem -Path ".\dist" -Filter "*.exe" -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -notmatch "blockmap" -and $_.Name -notmatch "uninstaller" } |
+# Ищем собранные файлы: установщик, portable и blockmap для автообновления
+$setupFile = Get-ChildItem -Path ".\dist" -Filter "AB-Runner-Setup-*.exe" -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTime -Descending |
+    Select-Object -First 1
+$portableFile = Get-ChildItem -Path ".\dist" -Filter "AB-Runner-Portable-*.exe" -ErrorAction SilentlyContinue |
     Sort-Object LastWriteTime -Descending |
     Select-Object -First 1
 
 $blockmapFile = Get-ChildItem -Path ".\dist" -Filter "*.blockmap" -ErrorAction SilentlyContinue |
     Select-Object -First 1
 
-if (-not $exeFile) {
-    Write-Host "[ERROR] .exe not found in dist/" -ForegroundColor Red
+if (-not $setupFile) {
+    Write-Host "[ERROR] Setup .exe not found in dist/" -ForegroundColor Red
     exit 1
 }
 
-$sizeMB = [math]::Round($exeFile.Length / 1MB, 2)
-Write-Host "[OK] Built: $($exeFile.Name)" -ForegroundColor Green
-Write-Host "     Size: $sizeMB MB" -ForegroundColor Gray
+$sizeMB = [math]::Round($setupFile.Length / 1MB, 2)
+Write-Host "[OK] Installer: $($setupFile.Name) ($sizeMB MB)" -ForegroundColor Green
+if ($portableFile) {
+    $portableSizeMB = [math]::Round($portableFile.Length / 1MB, 2)
+    Write-Host "[OK] Portable:  $($portableFile.Name) ($portableSizeMB MB)" -ForegroundColor Green
+}
+
+# Winget manifests (не публикуются автоматически, но генерируются рядом с dist)
+Write-Host "[WINGET] Generating manifests..." -ForegroundColor Gray
+npm run winget:generate
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "[WARN] Winget manifest generation failed" -ForegroundColor Yellow
+}
 
 # --- Проверка GitHub CLI ---
 $hasGh = Get-Command gh -ErrorAction SilentlyContinue
@@ -107,7 +119,10 @@ if (-not $hasGh) {
     Write-Host "       Install: winget install GitHub.cli" -ForegroundColor Gray
     Write-Host ""
     Write-Host "[FILE] Ready for manual upload:" -ForegroundColor Cyan
-    Write-Host "       $($exeFile.FullName)" -ForegroundColor White
+    Write-Host "       $($setupFile.FullName)" -ForegroundColor White
+    if ($portableFile) {
+        Write-Host "       $($portableFile.FullName)" -ForegroundColor White
+    }
     if ($blockmapFile) {
         Write-Host "       $($blockmapFile.FullName)" -ForegroundColor White
     }
@@ -129,10 +144,15 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # 2. Загружаем файлы
-Write-Host "[UPLOAD] Uploading .exe ($sizeMB MB)..." -ForegroundColor Cyan
-gh release upload "v$version" "$($exeFile.FullName)" --clobber
+Write-Host "[UPLOAD] Uploading installer ($sizeMB MB)..." -ForegroundColor Cyan
+gh release upload "v$version" "$($setupFile.FullName)" --clobber
 if ($LASTEXITCODE -ne 0) {
-    Write-Host "[WARN] .exe upload failed, try manually:" -ForegroundColor Yellow
+    Write-Host "[WARN] installer upload failed, try manually:" -ForegroundColor Yellow
+}
+
+if ($portableFile) {
+    Write-Host "[UPLOAD] Uploading portable..." -ForegroundColor Cyan
+    gh release upload "v$version" "$($portableFile.FullName)" --clobber
 }
 
 if ($blockmapFile) {

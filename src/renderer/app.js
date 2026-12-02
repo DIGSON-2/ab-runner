@@ -2,7 +2,6 @@ import {
   escapeHtml,
   txt,
   debounce,
-  cachedJsonParse,
   clampInt,
   clampDelay,
   clampScriptTimeout,
@@ -10,7 +9,30 @@ import {
   clampRequestRetries,
   MAX_DELAY_MS,
 } from './utils.js';
+import {
+  formatBytes,
+  formatDuration,
+  responseToText,
+  prettyResponseText,
+  parseJsonData,
+  isJsonData,
+  countMatches,
+  highlightText,
+  buildJsonNodes,
+  responseFileName,
+  pluralizeMatches,
+} from './responseViewer.js';
 import { collectionRelevance } from './search.js';
+import { parseUrlParams, applyUrlParams, paramsEqual } from './urlParams.js';
+import { findPathParamNames } from './pathParams.js';
+import { maskHeaders, maskUrl } from './redact.js';
+import { buildPostmanCollection, postmanFileName } from './postmanExport.js';
+import { buildCollectionFromOpenApi } from './openapiImport.js';
+import { createWebSocketClient, normalizeWebSocketUrl } from './websocketClient.js';
+import { initI18n, setLocale, getLocale, t } from './i18n.js';
+import { parseDataText } from './dataImport.js';
+import { filterCommandItems, clampContextMenuPosition, movePaletteSelection } from './palette.js';
+import { summarizeResults, summarizeTests, buildRunnerReport, reportToCsv, selectFailedItems, reportFileName } from './runnerReport.js';
 import { formatJSON, parseJsonValue, repairJsonText, stripJsonCommentsForFormat } from './jsonFormat.js';
 import { parseCurl } from './curlParser.js';
 import { countPostmanRequests } from './postman.js';
@@ -535,7 +557,13 @@ function normalizeStepScripts(step) {
   if (step.timeout != null && step.timeout !== '') step.timeout = clampRequestTimeout(step.timeout);
   else delete step.timeout;
   step.insecure = step.insecure === true;
-  if (!['headers', 'auth', 'body', 'scripts', 'documentation', 'settings'].includes(step.activeTab)) {
+  if (!step.pathParams || typeof step.pathParams !== 'object' || Array.isArray(step.pathParams)) step.pathParams = {};
+  step.followRedirects = step.followRedirects !== false;
+  step.proxyUrl = typeof step.proxyUrl === 'string' ? step.proxyUrl : '';
+  step.clientCertPath = typeof step.clientCertPath === 'string' ? step.clientCertPath : '';
+  step.clientKeyPath = typeof step.clientKeyPath === 'string' ? step.clientKeyPath : '';
+  step.caPath = typeof step.caPath === 'string' ? step.caPath : '';
+  if (!['params', 'headers', 'auth', 'body', 'scripts', 'documentation', 'settings'].includes(step.activeTab)) {
     step.activeTab = 'body';
   }
 }
@@ -964,7 +992,7 @@ function matchesCollection(col) {
 }
 searchInput.addEventListener('input', () => {
   searchQuery = searchInput.value.trim().toLowerCase();
-  renderTree();
+  debouncedTreeRender();
 });
 
 function prepareSearchState() {
@@ -1190,6 +1218,7 @@ function updatePlatformSelector() {
 environmentSelect.addEventListener('change', () => {
   data.activeEnvironmentId = environmentSelect.value || null;
   updatePlatformSelector();
+  updateStatusBar();
   debouncedSave();
   renderRightPanel();
   const selected = environmentSelect.options[environmentSelect.selectedIndex];
@@ -1948,11 +1977,19 @@ function renderFolderChildren(folderId, container, level) {
       delB.textContent = '✕';
       acts.append(addB, delB);
       div.append(nm, acts);
+      div.addEventListener('contextmenu', (e) => showFolderContextMenu(e, folder));
       const child = document.createElement('div');
       child.className = 'folder-children' + (isCol ? ' collapsed' : '');
       child.dataset.folderId = folder.id;
       container.append(div, child);
-      renderFolderContents(folder.id, child, level + 1);
+      if (isCol) {
+        // Свёрнутые папки не строят DOM детей: дерево с сотнями коллекций
+        // остаётся лёгким, содержимое создаётся при первом раскрытии.
+        child.dataset.lazy = '1';
+      } else {
+        renderFolderContents(folder.id, child, level + 1);
+        child.dataset.rendered = '1';
+      }
       div.addEventListener('click', (e) => {
         if (
           e.target.classList.contains('delete-folder-btn') ||
@@ -1971,6 +2008,11 @@ function renderFolderChildren(folderId, container, level) {
         const childEl = div.nextElementSibling; // folder-children
         if (childEl && childEl.classList.contains('folder-children')) {
           childEl.classList.toggle('collapsed', folder.collapsed);
+          if (!folder.collapsed && childEl.dataset.lazy === '1') {
+            renderFolderContents(folder.id, childEl, level + 1);
+            childEl.dataset.lazy = '';
+            childEl.dataset.rendered = '1';
+          }
         }
 
         // Сохраняем в фоне через requestIdleCallback
@@ -2104,6 +2146,33 @@ function renderFolderContents(fid, c, l) {
 }
 
 let treeListeners = false;
+let lastStatusBarText = '—';
+
+function updateStatusBar() {
+  const env = getActiveEnvironmentRecord();
+  const envEl = document.getElementById('statusBarEnv');
+  const collectionEl = document.getElementById('statusBarCollection');
+  const countsEl = document.getElementById('statusBarCounts');
+  if (envEl) envEl.textContent = t('status.env', { name: env?.name || 'No Environment' });
+  if (collectionEl) collectionEl.textContent = t('status.collection', { name: activeCollection?.name || '—' });
+  if (countsEl) {
+    const collections = (data.collections || []).length;
+    const steps = (data.collections || []).reduce((sum, collection) => sum + (collection.steps?.length || 0), 0);
+    countsEl.textContent = t('status.counts', { collections, steps });
+  }
+}
+
+function setStatusBarRunner(text) {
+  const el = document.getElementById('statusBarRunner');
+  if (el) el.textContent = text;
+}
+
+function setStatusBarLast(text) {
+  lastStatusBarText = text;
+  const el = document.getElementById('statusBarLast');
+  if (el) el.textContent = t('status.last', { text });
+}
+
 function renderTree() {
   prepareSearchState();
   if (collectionsCount) collectionsCount.textContent = String((data.collections || []).length);
@@ -2133,6 +2202,7 @@ function renderTree() {
       }
     });
   }
+  updateStatusBar();
 }
 // Перерисовка дерева — самая дорогая операция в интерфейсе (сотни узлов),
 // поэтому из обработчиков ввода её вызываем с задержкой.
@@ -2189,6 +2259,741 @@ function duplicateCollection(collection) {
   selectCollection(copy.id);
   toast('Коллекция скопирована', 'success');
 }
+// ================== Undo, context menus and command palette ==================
+let undoTimer = null;
+let pendingUndo = null;
+let activeContextMenu = null;
+
+const undoBar = document.getElementById('undoBar');
+const undoBarText = document.getElementById('undoBarText');
+const undoBarBtn = document.getElementById('undoBarBtn');
+const undoBarCloseBtn = document.getElementById('undoBarCloseBtn');
+const commandPalette = document.getElementById('commandPalette');
+const commandPaletteInput = document.getElementById('commandPaletteInput');
+const commandPaletteList = document.getElementById('commandPaletteList');
+
+let allPaletteItems = [];
+let paletteItems = [];
+let paletteIndex = 0;
+
+function hideUndoBar() {
+  if (undoTimer) clearTimeout(undoTimer);
+  undoTimer = null;
+  pendingUndo = null;
+  if (undoBar) undoBar.hidden = true;
+}
+
+function showUndoBar(message, action) {
+  if (!undoBar || !undoBarBtn) return;
+  if (undoTimer) clearTimeout(undoTimer);
+  pendingUndo = action;
+  undoBarText.textContent = message;
+  undoBar.hidden = false;
+  undoTimer = setTimeout(hideUndoBar, 9000);
+}
+
+if (undoBarBtn) {
+  undoBarBtn.addEventListener('click', () => {
+    const action = pendingUndo;
+    hideUndoBar();
+    if (action) action();
+  });
+}
+if (undoBarCloseBtn) undoBarCloseBtn.addEventListener('click', hideUndoBar);
+
+function closeContextMenu() {
+  if (activeContextMenu) {
+    activeContextMenu.remove();
+    activeContextMenu = null;
+  }
+  document.removeEventListener('mousedown', onContextMenuOutside, true);
+  document.removeEventListener('keydown', onContextMenuKey, true);
+}
+
+function onContextMenuOutside(event) {
+  if (activeContextMenu && !activeContextMenu.contains(event.target)) closeContextMenu();
+}
+
+function onContextMenuKey(event) {
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    event.stopPropagation();
+    closeContextMenu();
+  }
+}
+
+function showContextMenu(event, items) {
+  event.preventDefault();
+  event.stopPropagation();
+  closeContextMenu();
+  const menu = document.createElement('div');
+  menu.className = 'context-menu';
+  items.forEach((item) => {
+    if (item.separator) {
+      const separator = document.createElement('div');
+      separator.className = 'context-menu-separator';
+      menu.appendChild(separator);
+      return;
+    }
+    const row = document.createElement('div');
+    row.className = 'context-menu-item' + (item.danger ? ' danger' : '');
+    row.textContent = item.label;
+    row.addEventListener('click', (clickEvent) => {
+      clickEvent.stopPropagation();
+      closeContextMenu();
+      if (typeof item.run === 'function') item.run();
+    });
+    menu.appendChild(row);
+  });
+  document.body.appendChild(menu);
+  const rect = menu.getBoundingClientRect();
+  const position = clampContextMenuPosition({
+    x: event.clientX,
+    y: event.clientY,
+    width: rect.width,
+    height: rect.height,
+    viewportWidth: window.innerWidth,
+    viewportHeight: window.innerHeight,
+  });
+  menu.style.left = `${position.left}px`;
+  menu.style.top = `${position.top}px`;
+  activeContextMenu = menu;
+  setTimeout(() => {
+    document.addEventListener('mousedown', onContextMenuOutside, true);
+    document.addEventListener('keydown', onContextMenuKey, true);
+  }, 0);
+}
+
+function selectorValue(value) {
+  return window.CSS?.escape ? CSS.escape(String(value)) : String(value).replace(/["\\]/g, '\\$&');
+}
+
+function clickElement(selector) {
+  const element = document.querySelector(selector);
+  if (element) element.click();
+}
+
+async function renameCollection(collection) {
+  const name = await showInputModal('Новое название', collection.name || '');
+  if (!name || name === collection.name) return;
+  collection.name = name;
+  updateOpenTabName(collection);
+  await saveData();
+  renderTree();
+  if (activeCollectionId === collection.id) collectionNameInput.value = collection.name;
+  toast('Переименовано', 'success');
+}
+
+async function renameFolder(folder) {
+  const name = await showInputModal('Новое название папки', folder.name || '');
+  if (!name || name === folder.name) return;
+  folder.name = name;
+  await saveData();
+  renderTree();
+  toast('Папка переименована', 'success');
+}
+
+async function deleteCollection(collection) {
+  if (!(await confirmDialog('Удалить коллекцию', 'Удалить эту коллекцию?'))) return;
+  const index = data.collections.findIndex((item) => item.id === collection.id);
+  if (index === -1) return;
+  const removed = data.collections[index];
+  const removedTabs = openTabs.filter((tab) => tab.id === removed.id).map((tab) => ({ ...tab }));
+  const wasActive = activeCollectionId === removed.id;
+  const tabIndex = openTabs.findIndex((tab) => tab.id === removed.id);
+  data.collections.splice(index, 1);
+  if (tabIndex !== -1) openTabs.splice(tabIndex, 1);
+  if (wasActive) {
+    if (openTabs.length > 0) {
+      const nextIndex = tabIndex >= 0 ? Math.min(tabIndex, openTabs.length - 1) : 0;
+      selectCollection(openTabs[nextIndex].id);
+    } else {
+      activeCollectionId = null;
+      activeCollection = null;
+      syncOpenTabsState();
+      showEmptyState();
+    }
+  }
+  syncOpenTabsState();
+  renderTabs();
+  saveData();
+  renderTree();
+  toast('Коллекция удалена', 'success');
+  showUndoBar(`Коллекция «${removed.name || 'Без названия'}» удалена`, () => {
+    if (!data.collections.some((item) => item.id === removed.id)) {
+      data.collections.splice(Math.min(index, data.collections.length), 0, removed);
+    }
+    removedTabs.forEach((tab) => {
+      if (!openTabs.some((item) => item.id === tab.id)) openTabs.push(tab);
+    });
+    syncOpenTabsState();
+    renderTabs();
+    saveData();
+    renderTree();
+    selectCollection(removed.id);
+    toast('Коллекция восстановлена', 'success');
+  });
+}
+
+async function deleteStep(step, index) {
+  if (!activeCollection) return;
+  if (!(await confirmDialog('Удалить шаг', 'Удалить этот шаг?'))) return;
+  const collectionId = activeCollection.id;
+  const removed = activeCollection.steps.splice(index, 1)[0];
+  saveData();
+  renderSteps();
+  toast('Шаг удалён', 'success');
+  showUndoBar(`Шаг «${removed?.name || 'Без названия'}» удалён`, () => {
+    const target = data.collections.find((item) => item.id === collectionId);
+    if (!target || !removed) return;
+    target.steps.splice(Math.min(index, target.steps.length), 0, removed);
+    saveData();
+    renderTree();
+    if (activeCollectionId === collectionId) renderSteps();
+    toast('Шаг восстановлен', 'success');
+  });
+}
+
+function showCollectionContextMenu(event, collection) {
+  showContextMenu(event, [
+    { label: 'Открыть', run: () => selectCollection(collection.id) },
+    { label: 'Переименовать', run: () => renameCollection(collection) },
+    { label: 'Дублировать', run: () => duplicateCollection(collection) },
+    { label: 'Экспорт в Postman', run: () => exportPostmanCollection(collection) },
+    { separator: true },
+    { label: 'Удалить', danger: true, run: () => deleteCollection(collection) },
+  ]);
+}
+
+function showFolderContextMenu(event, folder) {
+  showContextMenu(event, [
+    {
+      label: 'Новая коллекция',
+      run: () =>
+        clickElement(`.folder-item[data-folder-id="${selectorValue(folder.id)}"] .folder-add-collection-btn`),
+    },
+    { label: 'Переименовать', run: () => renameFolder(folder) },
+    { separator: true },
+    {
+      label: 'Удалить папку',
+      danger: true,
+      run: () => clickElement(`.folder-item[data-folder-id="${selectorValue(folder.id)}"] .delete-folder-btn`),
+    },
+  ]);
+}
+
+function showStepContextMenu(event, step, index, card) {
+  showContextMenu(event, [
+    {
+      label: step.enabled === false ? 'Включить в Runner' : 'Отключить в Runner',
+      run: () => card.querySelector('.step-enabled-toggle')?.click(),
+    },
+    { label: 'Дублировать', run: () => duplicateStep(step, index) },
+    { separator: true },
+    { label: 'Удалить', danger: true, run: () => deleteStep(step, index) },
+  ]);
+}
+
+function uniqueCollectionName(name) {
+  const base = String(name || 'OpenAPI').trim() || 'OpenAPI';
+  if (!data.collections.some((collection) => collection.name === base)) return base;
+  let index = 2;
+  while (data.collections.some((collection) => collection.name === `${base} (${index})`)) index += 1;
+  return `${base} (${index})`;
+}
+
+function importOpenApi() {
+  const input = document.getElementById('openApiFileInput');
+  if (!input) {
+    toast('Поле выбора OpenAPI-файла недоступно', 'error');
+    return;
+  }
+  input.value = '';
+  input.click();
+}
+
+let openApiImportRunning = false;
+
+async function handleOpenApiFiles(files) {
+  if (!files || files.length === 0 || openApiImportRunning) return;
+  openApiImportRunning = true;
+  try {
+    let collectionsAdded = 0;
+    let stepsAdded = 0;
+    let firstCollectionId = null;
+    for (const file of files) {
+      try {
+        const text = await file.text();
+        const parsed = await window.api.parseOpenApi(text);
+        if (!parsed?.success) {
+          toast(`${file.name}: ${parsed?.error || 'не удалось разобрать документ'}`, 'error', 6000);
+          continue;
+        }
+        const built = buildCollectionFromOpenApi(parsed.data, {
+          fallbackName: file.name.replace(/\.(json|ya?ml)$/i, ''),
+        });
+        if (built.steps.length === 0) {
+          toast(`${file.name}: в документе нет операций`, 'warning', 5000);
+          continue;
+        }
+        const collection = {
+          id: generateUniqueId(),
+          name: uniqueCollectionName(built.name),
+          folderId: null,
+          steps: built.steps.map((step) => ({ ...step, id: generateStepId() })),
+          results: [],
+        };
+        data.collections.push(collection);
+        collectionsAdded += 1;
+        stepsAdded += collection.steps.length;
+        if (!firstCollectionId) firstCollectionId = collection.id;
+      } catch (e) {
+        toast(`${file.name}: ${e.message}`, 'error', 6000);
+      }
+    }
+    if (collectionsAdded === 0) {
+      toast('OpenAPI: ничего не импортировано', 'warning', 4000);
+      return;
+    }
+    await saveData();
+    renderTree();
+    selectCollection(firstCollectionId);
+    toast(`Импорт OpenAPI: коллекций ${collectionsAdded}, шагов ${stepsAdded}`, 'success', 4000);
+  } finally {
+    openApiImportRunning = false;
+    const input = document.getElementById('openApiFileInput');
+    if (input) input.value = '';
+  }
+}
+
+const openApiFileInput = document.getElementById('openApiFileInput');
+if (openApiFileInput) {
+  openApiFileInput.addEventListener('change', () => {
+    void handleOpenApiFiles([...openApiFileInput.files]);
+  });
+}
+const importOpenApiBtn = document.getElementById('importOpenApiBtn');
+if (importOpenApiBtn) importOpenApiBtn.addEventListener('click', () => importOpenApi());
+
+let wsClient = null;
+
+function appendWebSocketLog(kind, text) {
+  const log = document.getElementById('webSocketLog');
+  if (!log) return;
+  const row = document.createElement('div');
+  row.className = `ws-log-row ws-${kind}`;
+  const time = new Date().toLocaleTimeString();
+  const arrow = kind === 'in' ? '←' : kind === 'out' ? '→' : '·';
+  row.textContent = `[${time}] ${arrow} ${String(text)}`;
+  log.appendChild(row);
+  while (log.children.length > 500) log.firstElementChild.remove();
+  log.scrollTop = log.scrollHeight;
+}
+
+function setWebSocketStatus(text, cls = '') {
+  const status = document.getElementById('webSocketStatus');
+  if (!status) return;
+  status.textContent = text;
+  status.className = `ws-status${cls ? ' ' + cls : ''}`;
+}
+
+function updateWebSocketButtons(state) {
+  const connect = document.getElementById('webSocketConnectBtn');
+  const disconnect = document.getElementById('webSocketDisconnectBtn');
+  const send = document.getElementById('webSocketSendBtn');
+  if (connect) connect.disabled = state === 'connecting' || state === 'open';
+  if (disconnect) disconnect.disabled = !(state === 'connecting' || state === 'open');
+  if (send) send.disabled = state !== 'open';
+}
+
+function openWebSocketModal() {
+  const modal = document.getElementById('webSocketModal');
+  if (!modal) return;
+  modal.classList.add('active');
+  const urlInput = document.getElementById('webSocketUrlInput');
+  if (urlInput && !urlInput.value) {
+    urlInput.value = localStorage.getItem('abRunnerWsUrl') || '';
+  }
+  updateWebSocketButtons(wsClient ? wsClient.state : 'closed');
+  urlInput?.focus();
+}
+
+function closeWebSocketModal() {
+  const modal = document.getElementById('webSocketModal');
+  if (wsClient) {
+    const current = wsClient;
+    wsClient = null;
+    current.close();
+  }
+  modal?.classList.remove('active');
+  setWebSocketStatus('Не подключено');
+  updateWebSocketButtons('closed');
+}
+
+function connectWebSocket() {
+  let url;
+  try {
+    url = normalizeWebSocketUrl(document.getElementById('webSocketUrlInput')?.value);
+  } catch (e) {
+    toast(e.message, 'error');
+    return;
+  }
+  if (wsClient) {
+    const current = wsClient;
+    wsClient = null;
+    current.close();
+  }
+  setWebSocketStatus('Подключение…');
+  updateWebSocketButtons('connecting');
+  appendWebSocketLog('system', `Подключение к ${url}`);
+  try {
+    wsClient = createWebSocketClient({
+      url,
+      onOpen: () => {
+        localStorage.setItem('abRunnerWsUrl', url);
+        setWebSocketStatus('Подключено', 'connected');
+        updateWebSocketButtons('open');
+        appendWebSocketLog('system', 'Соединение открыто');
+      },
+      onMessage: (data) => appendWebSocketLog('in', data),
+      onError: () => {
+        setWebSocketStatus('Ошибка соединения', 'error');
+        appendWebSocketLog('system', 'Ошибка WebSocket');
+      },
+      onClose: (event, byUser) => {
+        wsClient = null;
+        appendWebSocketLog(
+          'system',
+          `Соединение закрыто (${event.code}${event.reason ? ': ' + event.reason : ''})`,
+        );
+        setWebSocketStatus(byUser ? 'Отключено' : 'Соединение закрыто');
+        updateWebSocketButtons('closed');
+      },
+    });
+  } catch (e) {
+    setWebSocketStatus('Ошибка соединения', 'error');
+    updateWebSocketButtons('closed');
+    appendWebSocketLog('system', e.message);
+    toast(e.message, 'error');
+  }
+}
+
+function sendWebSocketMessage() {
+  const input = document.getElementById('webSocketMessageInput');
+  const text = input?.value ?? '';
+  if (!text) return;
+  if (!wsClient || wsClient.state !== 'open') {
+    toast('Сначала подключитесь к WebSocket', 'warning', 3000);
+    return;
+  }
+  try {
+    wsClient.send(text);
+    appendWebSocketLog('out', text);
+    if (input) input.value = '';
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
+const webSocketBtn = document.getElementById('webSocketBtn');
+if (webSocketBtn) webSocketBtn.addEventListener('click', () => openWebSocketModal());
+document.getElementById('closeWebSocketModalBtn')?.addEventListener('click', () => closeWebSocketModal());
+document.getElementById('webSocketConnectBtn')?.addEventListener('click', () => connectWebSocket());
+document.getElementById('webSocketDisconnectBtn')?.addEventListener('click', () => {
+  if (wsClient) wsClient.close();
+});
+document.getElementById('webSocketSendBtn')?.addEventListener('click', () => sendWebSocketMessage());
+document.getElementById('webSocketClearBtn')?.addEventListener('click', () => {
+  const log = document.getElementById('webSocketLog');
+  if (log) log.innerHTML = '';
+});
+document.getElementById('webSocketMessageInput')?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    sendWebSocketMessage();
+  }
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && document.getElementById('webSocketModal')?.classList.contains('active')) {
+    closeWebSocketModal();
+  }
+});
+
+function openGrpcModal() {
+  const modal = document.getElementById('grpcModal');
+  if (!modal) return;
+  modal.classList.add('active');
+  const urlInput = document.getElementById('grpcUrlInput');
+  const methodInput = document.getElementById('grpcMethodInput');
+  if (urlInput && !urlInput.value) urlInput.value = localStorage.getItem('abRunnerGrpcUrl') || '';
+  if (methodInput && !methodInput.value) methodInput.value = localStorage.getItem('abRunnerGrpcMethod') || '';
+  document.getElementById('grpcStatus').textContent = '';
+  document.getElementById('grpcStatus').className = 'grpc-status';
+  (urlInput || document.getElementById('grpcProtoInput'))?.focus();
+}
+
+function closeGrpcModal() {
+  document.getElementById('grpcModal')?.classList.remove('active');
+}
+
+async function invokeGrpc() {
+  const status = document.getElementById('grpcStatus');
+  const response = document.getElementById('grpcResponse');
+  const button = document.getElementById('grpcInvokeBtn');
+  const url = document.getElementById('grpcUrlInput')?.value || '';
+  const method = document.getElementById('grpcMethodInput')?.value || '';
+  const protoText = document.getElementById('grpcProtoInput')?.value || '';
+  const message = document.getElementById('grpcMessageInput')?.value || '{}';
+  const metadata = document.getElementById('grpcMetadataInput')?.value || '';
+  const secure = document.getElementById('grpcTlsInput')?.checked === true;
+  if (!protoText.trim()) {
+    toast('Загрузите .proto файл', 'warning', 3000);
+    return;
+  }
+  if (status) {
+    status.textContent = 'Вызов…';
+    status.className = 'grpc-status';
+  }
+  if (response) response.textContent = '';
+  if (button) button.disabled = true;
+  try {
+    const result = await window.api.grpcUnary({
+      url,
+      method,
+      protoText,
+      message,
+      metadata,
+      secure,
+      timeout: 30000,
+    });
+    if (result?.success) {
+      localStorage.setItem('abRunnerGrpcUrl', url);
+      localStorage.setItem('abRunnerGrpcMethod', method);
+      if (status) status.textContent = `OK · ${result.timeMs} мс`;
+      if (response) response.textContent = result.response;
+    } else {
+      if (status) {
+        status.textContent = 'Ошибка';
+        status.className = 'grpc-status error';
+      }
+      if (response) {
+        response.textContent = [
+          result?.error,
+          result?.code !== undefined ? `code: ${result.code}` : '',
+          result?.details ? `details: ${result.details}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n');
+      }
+      toast(result?.error || 'Ошибка gRPC', 'error');
+    }
+  } catch (e) {
+    if (status) {
+      status.textContent = 'Ошибка';
+      status.className = 'grpc-status error';
+    }
+    if (response) response.textContent = e.message;
+    toast(e.message, 'error');
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+const grpcBtn = document.getElementById('grpcBtn');
+if (grpcBtn) grpcBtn.addEventListener('click', () => openGrpcModal());
+document.getElementById('closeGrpcModalBtn')?.addEventListener('click', () => closeGrpcModal());
+document.getElementById('grpcInvokeBtn')?.addEventListener('click', () => invokeGrpc());
+document.getElementById('grpcLoadProtoBtn')?.addEventListener('click', () => {
+  const input = document.getElementById('grpcProtoFileInput');
+  if (input) {
+    input.value = '';
+    input.click();
+  }
+});
+document.getElementById('grpcProtoFileInput')?.addEventListener('change', async (event) => {
+  const file = event.target.files?.[0];
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const textarea = document.getElementById('grpcProtoInput');
+    if (textarea) textarea.value = text;
+    const status = document.getElementById('grpcStatus');
+    if (status) {
+      status.textContent = file.name;
+      status.className = 'grpc-status';
+    }
+  } catch (e) {
+    toast('Не удалось прочитать .proto: ' + e.message, 'error');
+  }
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && document.getElementById('grpcModal')?.classList.contains('active')) {
+    closeGrpcModal();
+  }
+});
+
+async function exportPostmanCollection(targetCollection = activeCollection) {
+  if (!targetCollection) {
+    toast('Откройте коллекцию для экспорта', 'warning', 3000);
+    return;
+  }
+  try {
+    const collection = buildPostmanCollection(targetCollection);
+    const saved = await window.api.saveResponseFile(
+      JSON.stringify(collection, null, 2),
+      postmanFileName(targetCollection.name),
+    );
+    if (saved?.success) toast('Коллекция экспортирована в Postman', 'success', 3000);
+    else if (saved?.error) toast('Не удалось сохранить коллекцию: ' + saved.error, 'error');
+  } catch (e) {
+    toast('Ошибка экспорта: ' + e.message, 'error');
+  }
+}
+
+async function exportDiagnostics() {
+  try {
+    const result = await window.api.getDiagnostics?.();
+    if (!result?.success) {
+      toast('Не удалось собрать диагностику', 'error');
+      return;
+    }
+    const saved = await window.api.saveResponseFile(result.report, 'ab-runner-diagnostics.txt');
+    if (saved?.success) toast('Диагностика сохранена', 'success', 3000);
+    else if (saved?.error) toast('Не удалось сохранить диагностику: ' + saved.error, 'error');
+  } catch (e) {
+    toast('Ошибка диагностики: ' + e.message, 'error');
+  }
+}
+
+function getCommandItems() {
+  const actions = [
+    { label: 'Новый запрос', hint: 'Ctrl+N', group: 'Действия', run: () => newRootCollectionBtn.click() },
+    { label: 'Новая папка', hint: 'Ctrl+Shift+N', group: 'Действия', run: () => newFolderBtn.click() },
+    { label: 'Импорт Postman', group: 'Действия', run: () => importFilesBtn.click() },
+    { label: 'JSON Generator', group: 'Действия', run: () => globalJsonGeneratorBtn.click() },
+    { label: 'История', group: 'Действия', run: () => globalHistoryBtn.click() },
+    { label: 'Горячие клавиши', group: 'Действия', run: () => openHotkeysModal() },
+    { label: 'Сменить тему', group: 'Действия', run: () => themeToggleBtn.click() },
+    { label: 'Проверить обновления', group: 'Действия', run: () => runUpdateCheck() },
+    { label: 'Импорт OpenAPI', group: 'Действия', run: () => importOpenApi() },
+    { label: 'WebSocket', group: 'Инструменты', run: () => openWebSocketModal() },
+    { label: 'gRPC unary', group: 'Инструменты', run: () => openGrpcModal() },
+    { label: 'Экспорт Postman', group: 'Действия', run: () => exportPostmanCollection() },
+    { label: 'Экспорт диагностики', group: 'Действия', run: () => exportDiagnostics() },
+    {
+      label: 'Очистить cookies',
+      group: 'Действия',
+      run: async () => {
+        const result = await window.api.clearCookies?.();
+        toast(result?.count ? `Удалено cookies: ${result.count}` : 'Cookies уже пусты', 'info', 2500);
+      },
+    },
+  ];
+  const collections = (data.collections || []).map((collection) => ({
+    label: `Коллекция: ${collection.name || 'Без названия'}`,
+    group: 'Коллекции',
+    keywords: collection.name || '',
+    run: () => selectCollection(collection.id),
+  }));
+  return [...actions, ...collections];
+}
+
+function renderCommandPalette() {
+  if (!commandPaletteList || !commandPaletteInput) return;
+  const filtered = filterCommandItems(allPaletteItems, commandPaletteInput.value);
+  paletteIndex = 0;
+  commandPaletteList.innerHTML = '';
+  if (filtered.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'command-palette-empty';
+    empty.textContent = 'Ничего не найдено';
+    commandPaletteList.appendChild(empty);
+    paletteItems = [];
+    return;
+  }
+  paletteItems = filtered;
+  let lastGroup = '';
+  filtered.forEach((item, index) => {
+    if (item.group && item.group !== lastGroup) {
+      const header = document.createElement('div');
+      header.className = 'command-palette-group';
+      header.textContent = item.group;
+      commandPaletteList.appendChild(header);
+      lastGroup = item.group;
+    }
+    const row = document.createElement('div');
+    row.className = 'command-palette-item' + (index === 0 ? ' selected' : '');
+    const label = document.createElement('span');
+    label.textContent = item.label;
+    row.appendChild(label);
+    if (item.hint) {
+      const hint = document.createElement('span');
+      hint.className = 'command-palette-hint';
+      hint.textContent = item.hint;
+      row.appendChild(hint);
+    }
+    row.addEventListener('click', () => runPaletteItem(index));
+    commandPaletteList.appendChild(row);
+  });
+}
+
+function selectPaletteIndex(nextIndex) {
+  const rows = commandPaletteList?.querySelectorAll('.command-palette-item');
+  if (!rows || rows.length === 0) return;
+  paletteIndex = movePaletteSelection(nextIndex, 0, rows.length);
+  rows.forEach((row, index) => row.classList.toggle('selected', index === paletteIndex));
+  rows[paletteIndex]?.scrollIntoView({ block: 'nearest' });
+}
+
+function runPaletteItem(index) {
+  const item = paletteItems[index];
+  closeCommandPalette();
+  if (item && typeof item.run === 'function') item.run();
+}
+
+function openCommandPalette() {
+  if (!commandPalette || !commandPaletteInput) return;
+  allPaletteItems = getCommandItems();
+  commandPaletteInput.value = '';
+  commandPalette.classList.add('active');
+  commandPalette.setAttribute('aria-hidden', 'false');
+  renderCommandPalette();
+  requestAnimationFrame(() => commandPaletteInput.focus());
+}
+
+function closeCommandPalette() {
+  if (!commandPalette) return;
+  commandPalette.classList.remove('active');
+  commandPalette.setAttribute('aria-hidden', 'true');
+  paletteItems = [];
+}
+
+function toggleCommandPalette() {
+  if (commandPalette?.classList.contains('active')) closeCommandPalette();
+  else openCommandPalette();
+}
+
+if (commandPaletteInput) {
+  commandPaletteInput.addEventListener('input', renderCommandPalette);
+  commandPaletteInput.addEventListener('keydown', (event) => {
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      selectPaletteIndex(paletteIndex + 1);
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      selectPaletteIndex(paletteIndex - 1);
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      runPaletteItem(paletteIndex);
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeCommandPalette();
+    }
+  });
+}
+commandPalette?.querySelector('.command-palette-backdrop')?.addEventListener('click', closeCommandPalette);
+
 function renderCollectionItemWithFolder(col, container, folderPath) {
   const div = document.createElement('div');
   div.className = `collection-item search-result${activeCollectionId === col.id ? ' active' : ''}`;
@@ -2250,35 +3055,11 @@ function renderCollectionItemWithFolder(col, container, folderPath) {
       selectCollection(col.id);
     }
   });
-  del.addEventListener('click', async (e) => {
+  del.addEventListener('click', (e) => {
     e.stopPropagation();
-    if (await confirmDialog('Удалить коллекцию', 'Удалить эту коллекцию?')) {
-      data.collections = data.collections.filter((c) => c.id !== col.id);
-
-      // Remove from tabs if present
-      const tabIdx = openTabs.findIndex((t) => t.id === col.id);
-      if (tabIdx !== -1) {
-        openTabs.splice(tabIdx, 1);
-        syncOpenTabsState();
-        renderTabs();
-      }
-
-      if (activeCollectionId === col.id) {
-        if (openTabs.length > 0) {
-          const nextTab = openTabs[Math.min(tabIdx, openTabs.length - 1)];
-          selectCollection(nextTab.id);
-        } else {
-          activeCollectionId = null;
-          activeCollection = null;
-          syncOpenTabsState();
-          showEmptyState();
-        }
-      }
-      saveData();
-      renderTree();
-      toast('Коллекция удалена', 'success');
-    }
+    deleteCollection(col);
   });
+  div.addEventListener('contextmenu', (e) => showCollectionContextMenu(e, col));
   nm.addEventListener('dblclick', async (e) => {
     e.stopPropagation();
     const n = await showInputModal('Новое название', col.name);
@@ -2335,23 +3116,11 @@ function renderCollectionItem(col, container, lvl) {
     if (e.target.classList.contains('delete-collection-btn') || e.target.classList.contains('duplicate-collection-btn')) return;
     selectCollection(col.id);
   });
-  del.addEventListener('click', async (e) => {
+  del.addEventListener('click', (e) => {
     e.stopPropagation();
-    if (await confirmDialog('Удалить коллекцию', 'Удалить эту коллекцию?')) {
-      data.collections = data.collections.filter((c) => c.id !== col.id);
-      openTabs = openTabs.filter((t) => t.id !== col.id);
-      if (activeCollectionId === col.id) {
-        activeCollectionId = null;
-        activeCollection = null;
-        showEmptyState();
-      }
-      syncOpenTabsState();
-      renderTabs();
-      saveData();
-      renderTree();
-      toast('Коллекция удалена', 'success');
-    }
+    deleteCollection(col);
   });
+  div.addEventListener('contextmenu', (e) => showCollectionContextMenu(e, col));
   nm.addEventListener('dblclick', async (e) => {
     e.stopPropagation();
     const n = await showInputModal('Новое название', col.name);
@@ -2963,19 +3732,16 @@ function createStepCard(step, idx) {
   delB.className = 'danger';
   delB.style.cssText = 'padding:2px 8px;font-size:12px;';
   delB.textContent = 'Удалить';
-  delB.onclick = async () => {
-    if (await confirmDialog('Удалить шаг', 'Удалить этот шаг?')) {
-      activeCollection.steps.splice(idx, 1);
-      saveData();
-      renderSteps();
-      toast('Шаг удалён', 'success');
-    }
-  };
+  delB.onclick = () => deleteStep(step, idx);
 
   acts.append(sendB, dupB, curlB, copyCurlB, delB);
   hdr.append(enabledCb, nm, acts);
   card.appendChild(hdr);
   card.classList.toggle('step-disabled', step.enabled === false);
+  card.addEventListener('contextmenu', (event) => {
+    if (event.target.closest('input, textarea, select, button, .CodeMirror')) return;
+    showStepContextMenu(event, step, idx, card);
+  });
 
   // ================== Name ==================
   const nf = document.createElement('div');
@@ -3062,6 +3828,7 @@ function createStepCard(step, idx) {
     tc.appendChild(b);
     return { b, c };
   };
+  crt('params', 'Params');
   crt('headers', 'Headers');
   crt('auth', 'Authorization');
   crt('body', 'Body');
@@ -3098,6 +3865,141 @@ function createStepCard(step, idx) {
   tb[step.activeTab].classList.add('active');
   tbc[step.activeTab].classList.add('active');
 
+  // ================== Params Tab ==================
+  if (!Array.isArray(step.params)) step.params = parseUrlParams(ui.value || step.url);
+  const paramsTable = document.createElement('table');
+  paramsTable.className = 'headers-table params-table';
+  paramsTable.innerHTML = '<thead><tr><th class="header-enabled"></th><th>Ключ</th><th>Значение</th><th class="header-actions"></th></tr></thead>';
+  const paramsBody = document.createElement('tbody');
+  paramsTable.appendChild(paramsBody);
+
+  const syncUrlFromParams = () => {
+    const next = applyUrlParams(step.url || '', step.params);
+    step.url = next;
+    ui.value = next;
+    debouncedSave();
+  };
+
+  const renderParams = () => {
+    paramsBody.innerHTML = '';
+    step.params.forEach((param, index) => {
+      const tr = document.createElement('tr');
+      const tdEnabled = document.createElement('td');
+      tdEnabled.className = 'header-enabled';
+      const enabledCb = document.createElement('input');
+      enabledCb.type = 'checkbox';
+      enabledCb.checked = param.enabled !== false;
+      enabledCb.title = 'Отправлять параметр';
+      enabledCb.addEventListener('change', () => {
+        param.enabled = enabledCb.checked;
+        syncUrlFromParams();
+      });
+      tdEnabled.appendChild(enabledCb);
+
+      const tdKey = document.createElement('td');
+      const keyInput = document.createElement('input');
+      keyInput.type = 'text';
+      keyInput.value = param.key || '';
+      keyInput.placeholder = 'Ключ';
+      keyInput.addEventListener('input', () => {
+        param.key = keyInput.value;
+        syncUrlFromParams();
+      });
+      tdKey.appendChild(keyInput);
+
+      const tdValue = document.createElement('td');
+      const valueInput = document.createElement('input');
+      valueInput.type = 'text';
+      valueInput.value = param.value || '';
+      valueInput.placeholder = 'Значение';
+      valueInput.addEventListener('input', () => {
+        param.value = valueInput.value;
+        syncUrlFromParams();
+      });
+      tdValue.appendChild(valueInput);
+
+      const tdActions = document.createElement('td');
+      tdActions.className = 'header-actions';
+      const removeBtn = document.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.className = 'secondary';
+      removeBtn.textContent = '✕';
+      removeBtn.title = 'Удалить параметр';
+      removeBtn.addEventListener('click', () => {
+        step.params.splice(index, 1);
+        renderParams();
+        syncUrlFromParams();
+      });
+      tdActions.appendChild(removeBtn);
+
+      tr.append(tdEnabled, tdKey, tdValue, tdActions);
+      paramsBody.appendChild(tr);
+    });
+  };
+
+  const addParamBtn = document.createElement('button');
+  addParamBtn.type = 'button';
+  addParamBtn.className = 'secondary params-add-btn';
+  addParamBtn.textContent = '+ Параметр';
+  addParamBtn.addEventListener('click', () => {
+    step.params.push({ key: '', value: '', enabled: true });
+    renderParams();
+    const rows = paramsBody.querySelectorAll('tr');
+    const lastRow = rows[rows.length - 1];
+    if (lastRow) lastRow.querySelector('input[type="text"]')?.focus();
+  });
+
+  const pathParamsContainer = document.createElement('div');
+  pathParamsContainer.className = 'path-params-container';
+
+  const renderPathParams = () => {
+    pathParamsContainer.innerHTML = '';
+    const title = document.createElement('div');
+    title.className = 'path-params-title';
+    title.textContent = 'Path-переменные';
+    pathParamsContainer.appendChild(title);
+    const names = findPathParamNames(ui.value || step.url || '');
+    if (names.length === 0) {
+      const hint = document.createElement('div');
+      hint.className = 'step-settings-hint';
+      hint.textContent = 'Добавьте в URL сегмент вида :id, чтобы задать path-переменную.';
+      pathParamsContainer.appendChild(hint);
+      return;
+    }
+    names.forEach((name) => {
+      const field = document.createElement('div');
+      field.className = 'path-param-field';
+      const label = document.createElement('label');
+      label.textContent = `:${name}`;
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.placeholder = 'Значение';
+      input.value = step.pathParams?.[name] || '';
+      input.addEventListener('input', () => {
+        if (!step.pathParams || typeof step.pathParams !== 'object') step.pathParams = {};
+        step.pathParams[name] = input.value;
+        debouncedSave();
+      });
+      field.append(label, input);
+      pathParamsContainer.appendChild(field);
+    });
+  };
+
+  const paramsContainer = document.createElement('div');
+  paramsContainer.className = 'params-container';
+  paramsContainer.append(paramsTable, addParamBtn, pathParamsContainer);
+  tbc.params.appendChild(paramsContainer);
+  renderParams();
+  renderPathParams();
+
+  ui.addEventListener('blur', () => {
+    const parsed = parseUrlParams(ui.value);
+    if (!paramsEqual(step.params, parsed)) {
+      step.params = parsed;
+      renderParams();
+    }
+    renderPathParams();
+  });
   // ================== Headers Tab ==================
   let hArr = step.customHeaders;
   if (!Array.isArray(hArr)) {
@@ -4183,10 +5085,94 @@ function createStepCard(step, idx) {
   });
   const insecureHint = txt('div', 'Полезно для внутренних API с самоподписанным сертификатом. Включайте осознанно.', 'step-settings-hint');
 
-  settingsContainer.append(settingsHint, timeoutField, retriesField, insecureRow, insecureHint);
+  const redirectRow = document.createElement('div');
+  redirectRow.className = 'step-insecure-row';
+  const redirectCb = document.createElement('input');
+  redirectCb.type = 'checkbox';
+  redirectCb.checked = step.followRedirects !== false;
+  redirectCb.addEventListener('change', () => {
+    step.followRedirects = redirectCb.checked;
+    debouncedSave();
+  });
+  const redirectText = document.createElement('span');
+  redirectText.textContent = 'Следовать редиректам (3xx)';
+  redirectRow.append(redirectCb, redirectText);
+  redirectRow.addEventListener('click', (e) => {
+    if (e.target === redirectCb) return;
+    redirectCb.checked = !redirectCb.checked;
+    step.followRedirects = redirectCb.checked;
+    debouncedSave();
+  });
+
+  const networkContainer = document.createElement('div');
+  networkContainer.className = 'step-network-settings';
+  networkContainer.appendChild(txt('div', 'Прокси и клиентские сертификаты (PEM)', 'step-settings-hint'));
+
+  const proxyField = document.createElement('div');
+  proxyField.className = 'field';
+  proxyField.appendChild(txt('label', 'Прокси'));
+  const proxyInput = document.createElement('input');
+  proxyInput.type = 'text';
+  proxyInput.placeholder = 'http://proxy:8080';
+  proxyInput.value = step.proxyUrl || '';
+  proxyInput.addEventListener('input', () => {
+    step.proxyUrl = proxyInput.value.trim();
+    debouncedSave();
+  });
+  proxyField.appendChild(proxyInput);
+  networkContainer.appendChild(proxyField);
+
+  const createPathField = (labelText, value, onChange) => {
+    const field = document.createElement('div');
+    field.className = 'field path-field';
+    field.appendChild(txt('label', labelText));
+    const row = document.createElement('div');
+    row.className = 'path-input-row';
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.placeholder = 'Путь к файлу';
+    input.value = value || '';
+    input.addEventListener('input', () => onChange(input.value.trim()));
+    const pickButton = document.createElement('button');
+    pickButton.type = 'button';
+    pickButton.className = 'secondary path-pick-btn';
+    pickButton.textContent = 'Выбрать';
+    const fileInput = document.createElement('input');
+    fileInput.type = 'file';
+    fileInput.accept = '.pem,.crt,.cer,.key';
+    fileInput.style.display = 'none';
+    fileInput.addEventListener('change', () => {
+      const file = fileInput.files?.[0];
+      if (!file) return;
+      input.value = file.path;
+      onChange(file.path);
+    });
+    pickButton.addEventListener('click', () => fileInput.click());
+    row.append(input, pickButton, fileInput);
+    field.appendChild(row);
+    return field;
+  };
+
+  networkContainer.append(
+    createPathField('Клиентский сертификат', step.clientCertPath, (value) => {
+      step.clientCertPath = value;
+      debouncedSave();
+    }),
+    createPathField('Ключ клиента', step.clientKeyPath, (value) => {
+      step.clientKeyPath = value;
+      debouncedSave();
+    }),
+    createPathField('CA-сертификат (необязательно)', step.caPath, (value) => {
+      step.caPath = value;
+      debouncedSave();
+    }),
+    txt('div', 'Сертификат и ключ указываются вместе; файлы читаются только при выполнении запроса.', 'step-settings-hint'),
+  );
+
+  settingsContainer.append(settingsHint, timeoutField, retriesField, insecureRow, redirectRow, networkContainer, insecureHint);
   tbc.settings.appendChild(settingsContainer);
 
-  card.append(tbc.headers, tbc.auth, tbc.body, tbc.scripts, tbc.documentation, tbc.settings);
+  card.append(tbc.params, tbc.headers, tbc.auth, tbc.body, tbc.scripts, tbc.documentation, tbc.settings);
 
   // ================== Save Logic ==================
   const save = () => {
@@ -4217,6 +5203,8 @@ let runnerAutoHideTimer = null;
 // Прогресс-события идут отдельным каналом IPC и могут прийти уже после ответа
 // run-collection — тогда они затирали итоговую сводку.
 let runnerRunActive = false;
+let lastRunItems = [];
+let lastRunMeta = null;
 
 // Ограничения на объём результатов: раньше они копились без предела и
 // раздували data-файл (в реальных данных — половина 48 МБ).
@@ -4244,12 +5232,71 @@ function scheduleRunnerAutoHide(delay = 7000) {
   if (runnerAutoHideTimer) clearTimeout(runnerAutoHideTimer);
   runnerAutoHideTimer = setTimeout(() => {
     hideContextRunner();
-    runnerResultsBody.innerHTML = '';
   }, delay);
 }
 
 if (hideRunnerResultsBtn) hideRunnerResultsBtn.addEventListener('click', hideContextRunner);
+const showRunnerResultsBtn = document.getElementById('showRunnerResultsBtn');
+if (showRunnerResultsBtn) {
+  showRunnerResultsBtn.addEventListener('click', () => showContextRunner());
+}
 if (openHistoryFromRunnerBtn) openHistoryFromRunnerBtn.addEventListener('click', () => globalHistoryBtn?.click());
+
+const exportRunnerReportJsonBtn = document.getElementById('exportRunnerReportJsonBtn');
+const exportRunnerReportCsvBtn = document.getElementById('exportRunnerReportCsvBtn');
+const rerunFailedBtn = document.getElementById('rerunFailedBtn');
+
+function getCurrentRunnerReport() {
+  if (!activeCollection || !Array.isArray(activeCollection.results) || activeCollection.results.length === 0) {
+    toast('Сначала выполните коллекцию', 'warning', 3000);
+    return null;
+  }
+  return buildRunnerReport(activeCollection.results, {
+    collection: activeCollection.name || '',
+    environment: lastRunMeta?.environment || '',
+    startedAt: lastRunMeta?.startedAt || '',
+    finishedAt: lastRunMeta?.finishedAt || '',
+  });
+}
+
+async function exportRunnerReport(format) {
+  const report = getCurrentRunnerReport();
+  if (!report || !window.api.saveResponseFile) return;
+  const content = format === 'csv' ? reportToCsv(report) : JSON.stringify(report, null, 2);
+  try {
+    const result = await window.api.saveResponseFile(content, reportFileName(report.collection, format));
+    if (result?.success) toast(`Отчёт ${format.toUpperCase()} сохранён`, 'success', 3000);
+    else if (result?.error) toast('Не удалось сохранить отчёт: ' + result.error, 'error');
+  } catch (e) {
+    toast('Не удалось сохранить отчёт: ' + e.message, 'error');
+  }
+}
+
+if (exportRunnerReportJsonBtn) exportRunnerReportJsonBtn.addEventListener('click', () => exportRunnerReport('json'));
+if (exportRunnerReportCsvBtn) exportRunnerReportCsvBtn.addEventListener('click', () => exportRunnerReport('csv'));
+
+if (rerunFailedBtn) {
+  rerunFailedBtn.addEventListener('click', () => {
+    if (!activeCollection || !Array.isArray(activeCollection.results) || activeCollection.results.length === 0) {
+      toast('Сначала выполните коллекцию', 'warning', 3000);
+      return;
+    }
+    const failed = selectFailedItems(activeCollection.results, lastRunItems);
+    if (!failed.length) {
+      toast('Упавших запросов нет', 'info', 2500);
+      return;
+    }
+    if (!runnerJsonInput) return;
+    runnerJsonInput.value = JSON.stringify(failed);
+    runnerJsonInput.dispatchEvent(new Event('input', { bubbles: true }));
+    if (typeof updateRunnerJsonStatus === 'function') updateRunnerJsonStatus();
+    toast(`Повторный запуск: ${failed.length} элем.`, 'info', 2500);
+    runCollectionBtn.click();
+  });
+}
+
+const concurrencyInput = document.getElementById('concurrencyInput');
+const stopOnErrorInput = document.getElementById('stopOnErrorInput');
 
 runCollectionBtn.addEventListener('click', async () => {
   if (!activeCollection || !activeCollection.steps?.length) {
@@ -4259,6 +5306,15 @@ runCollectionBtn.addEventListener('click', async () => {
   const stepsToRun = activeCollection.steps.filter((step) => step.enabled !== false);
   if (!stepsToRun.length) {
     toast('Все шаги отключены для Runner', 'warning');
+    return;
+  }
+  const concurrency = clampInt(concurrencyInput?.value, 1, 10, 1);
+  const stopOnError = stopOnErrorInput?.checked === true;
+  const hasScripts = stepsToRun.some(
+    (step) => String(step.scripts?.prerequest?.code || '').trim() || String(step.scripts?.postresponse?.code || '').trim(),
+  );
+  if (concurrency > 1 && hasScripts) {
+    toast('Параллельный режим недоступен: в запросах есть scripts', 'warning', 5000);
     return;
   }
   const invalidStep = stepsToRun.find((step) => !prepareRawJsonBody(step));
@@ -4285,6 +5341,12 @@ runCollectionBtn.addEventListener('click', async () => {
     // Отрицательные и дробные значения приводим к нормальному виду.
     delayInput.value = String(delay);
   }
+  lastRunItems = Array.isArray(items) ? items : [];
+  lastRunMeta = {
+    collection: activeCollection.name || '',
+    startedAt: new Date().toISOString(),
+    environment: getActiveEnvironment()?.name || '',
+  };
   if (stopCollectionBtn) {
     stopCollectionBtn.style.display = 'flex';
     runCollectionBtn.style.display = 'none';
@@ -4297,6 +5359,8 @@ runCollectionBtn.addEventListener('click', async () => {
     '<div style="color: var(--accent); font-style: italic; padding: 8px 0;">⏳ Запуск и выполнение запросов...</div>';
   let runSucceeded = false;
   runnerRunActive = true;
+  setStatusBarRunner(t('status.runnerRunning'));
+  setStatusBarLast('—');
   try {
     const result = await window.api.runCollection(
       stepsToRun,
@@ -4305,12 +5369,16 @@ runCollectionBtn.addEventListener('click', async () => {
       activeCollection.name,
       getActiveEnvironment(),
       activeCollection.id,
+      { concurrency, stopOnError },
     );
     // Ответ main может обогнать последнее progress-событие: даём очереди
     // доехать, иначе последняя строка терялась, а сводка перезаписывалась.
     await new Promise((resolve) => setTimeout(resolve, 60));
     // Ответ получен — поздние progress-события больше не должны перерисовывать панель.
     runnerRunActive = false;
+    setStatusBarRunner(t('status.runnerReady'));
+    setStatusBarLast(`${result.totalExecuted ?? 0} запросов за ${formatTime(result.totalTime || 0)}`);
+    if (lastRunMeta) lastRunMeta.finishedAt = new Date().toISOString();
     applyRuntimeEnvironmentValues(result.environment);
     if (!result.success) {
       // Запуск прерван script (pm.abort) или ошибкой валидации в главном процессе.
@@ -4324,6 +5392,8 @@ runCollectionBtn.addEventListener('click', async () => {
       toast(reason, 'warning', 5000);
     } else {
       runSucceeded = true;
+      const runSummary = summarizeResults(activeCollection.results);
+      const testSummary = summarizeTests(activeCollection.results);
       progressEl.innerHTML = `
             <div style="display: flex; flex-direction: column; gap: 8px; font-size: 13px; background: var(--success-bg); padding: 16px; border-radius: var(--radius-md); border-left: 4px solid var(--success); margin-top: 12px;">
                 <div style="font-weight: 700; color: var(--success); font-size: 15px; display: flex; align-items: center; gap: 8px;">✅ Выполнение завершено!</div>
@@ -4341,12 +5411,15 @@ runCollectionBtn.addEventListener('click', async () => {
                         <div style="font-size: 18px; font-weight: 700; color: var(--accent);">${formatTime(result.avgTime)}</div>
                     </div>
                 </div>
+                <div style="font-size: 12px; color: var(--text-secondary);">Успешно: ${runSummary.passed} · Ошибок: ${runSummary.failed} · Успешность: ${runSummary.successRate}%${testSummary.total ? ` · Тесты: ${testSummary.passed}/${testSummary.total}` : ''}</div>
             </div>
         `;
       toast('Коллекция выполнена', 'success');
     }
   } catch (e) {
     runnerRunActive = false;
+    setStatusBarRunner(t('status.runnerReady'));
+    setStatusBarLast(t('status.errorRun'));
     progressEl.innerHTML = `
             <div style="display: flex; flex-direction: column; gap: 8px; font-size: 13px; background: var(--error-bg); padding: 16px; border-radius: var(--radius-md); border-left: 4px solid var(--danger); margin-top: 12px;">
                 <div style="font-weight: 700; color: var(--danger); font-size: 15px;">❌ Критическая ошибка выполнения</div>
@@ -4354,6 +5427,9 @@ runCollectionBtn.addEventListener('click', async () => {
             </div>
         `;
     toast('Ошибка: ' + e.message, 'error');
+  }
+  if (showRunnerResultsBtn) {
+    showRunnerResultsBtn.style.display = activeCollection.results?.length ? 'inline-flex' : 'none';
   }
   if (runSucceeded) scheduleRunnerAutoHide();
   if (stopCollectionBtn) {
@@ -4444,6 +5520,7 @@ window.api.onProgress((progressData) => {
   td4.style.fontSize = '12px';
   row.appendChild(td4);
   runnerResultsBody.appendChild(row);
+  setStatusBarLast(`${success ? '✓' : '✗'} ${status || 'ERROR'} · ${requestDuration} мс`);
   // Держим в DOM только последние строки, иначе многотысячный запуск
   // превращает таблицу в тормозящую страницу.
   while (runnerResultsBody.children.length > MAX_RUNNER_ROWS) {
@@ -4469,6 +5546,9 @@ window.api.onProgress((progressData) => {
     }
   }
   row.addEventListener('dblclick', () => showResponseDetails(row));
+  row.addEventListener('contextmenu', (event) =>
+    showContextMenu(event, [{ label: 'Открыть детали', run: () => showResponseDetails(row) }]),
+  );
   const progressPercent = Math.round((requestNumber / totalRequests) * 100);
   progressEl.innerHTML = `
         <div style="display: flex; flex-direction: column; gap: 4px; font-size: 12px;">
@@ -4509,6 +5589,9 @@ function _renderRunnerTable(res) {
     tdTime.textContent = r.requestDuration ? `${r.requestDuration}ms` : '—';
     row.appendChild(tdTime);
     row.addEventListener('dblclick', () => showResponseDetails(row));
+  row.addEventListener('contextmenu', (event) =>
+    showContextMenu(event, [{ label: 'Открыть детали', run: () => showResponseDetails(row) }]),
+  );
     runnerResultsBody.appendChild(row);
   });
 }
@@ -4811,7 +5894,7 @@ function createHistoryRow(e) {
     txt('td', e.item),
     txt('td', e.stepName),
   );
-  const tu = txt('td', e.url);
+  const tu = txt('td', maskUrl(e.url));
   tu.style.cssText = 'max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
   row.appendChild(tu);
   const ts = document.createElement('td');
@@ -4824,6 +5907,11 @@ function createHistoryRow(e) {
   );
   row.appendChild(ts);
   row.addEventListener('dblclick', () => showHistoryDetail(e));
+  row.addEventListener('contextmenu', (event) => {
+    const items = [{ label: 'Открыть детали', run: () => showHistoryDetail(e) }];
+    if (e.url) items.push({ label: 'Копировать URL', run: () => copyToClipboard(e.url, 'URL скопирован') });
+    showContextMenu(event, items);
+  });
   return row;
 }
 
@@ -4831,7 +5919,18 @@ function renderHistoryRow(e, container) {
   container.appendChild(createHistoryRow(e));
 }
 function showHistoryDetail(e) {
-  const rd = { status: e.status, statusText: '', headers: e.responseHeaders || {}, data: e.responseData, url: e.url };
+  const rd = {
+    status: e.status,
+    statusText: '',
+    headers: e.responseHeaders || {},
+    data: e.responseData,
+    url: e.url,
+    finalUrl: e.finalUrl || '',
+    redirectCount: e.redirectCount || 0,
+    sizeBytes: e.sizeBytes || 0,
+    durationMs: e.networkDurationMs || e.durationMs || 0,
+    tests: Array.isArray(e.responseTests) ? e.responseTests : [],
+  };
   buildDetailContent({
     responseData: JSON.stringify(rd),
     error: e.success ? null : e.error,
@@ -4861,20 +5960,170 @@ function showResponseDetails(row) {
   detailModalTitle.textContent = `Детали: ${row.dataset.stepName}`;
   detailModal.classList.add('active');
 }
+
 function formatJsonBlock(data) {
   if (data == null) return '<span style="color:var(--text-secondary)">Пусто</span>';
-  let str = typeof data === 'string' ? data : JSON.stringify(data);
-  let fmt = str,
-    isJ = false;
+  const str = typeof data === 'string' ? data : JSON.stringify(data);
+  let fmt = str;
+  let isJ = false;
   try {
-    const p = JSON.parse(str);
-    fmt = JSON.stringify(p, null, 2);
+    fmt = JSON.stringify(JSON.parse(str), null, 2);
     isJ = true;
   } catch {
-    /* ignore */
+    /* not JSON */
   }
   return `<pre class="${isJ ? 'json-display' : 'text-display'}">${escapeHtml(fmt)}</pre>`;
 }
+
+function jsonLeafType(value) {
+  if (value === null) return 'null';
+  const type = typeof value;
+  if (type === 'number') return 'number';
+  if (type === 'boolean') return 'boolean';
+  return 'string';
+}
+
+function formatJsonLeaf(value) {
+  return typeof value === 'string' ? JSON.stringify(value) : String(value);
+}
+
+function renderJsonTree(node) {
+  if (node.kind === 'leaf' || node.kind === 'truncated') {
+    const row = document.createElement('div');
+    row.className = 'json-tree-leaf' + (node.kind === 'truncated' ? ' json-tree-truncated-row' : '');
+    if (node.key !== '') {
+      const key = document.createElement('span');
+      key.className = 'json-tree-key';
+      key.textContent = `${node.key}: `;
+      row.appendChild(key);
+    }
+    const value = document.createElement('span');
+    if (node.kind === 'truncated') {
+      value.className = 'json-tree-truncated';
+      value.textContent = String(node.value ?? '…');
+    } else {
+      value.className = `json-tree-value json-${jsonLeafType(node.value)}`;
+      value.textContent = formatJsonLeaf(node.value);
+    }
+    row.appendChild(value);
+    return row;
+  }
+
+  const details = document.createElement('details');
+  details.className = 'json-tree-node';
+  details.open = node.open === true;
+  const summary = document.createElement('summary');
+  const key = document.createElement('span');
+  key.className = 'json-tree-key';
+  key.textContent = node.key !== '' ? `${node.key}: ` : '';
+  const type = document.createElement('span');
+  type.className = 'json-tree-type';
+  type.textContent = node.isArray ? `[${node.children.length}]` : `{${node.children.length}}`;
+  summary.append(key, type);
+  const children = document.createElement('div');
+  children.className = 'json-tree-children';
+  node.children.forEach((child) => children.appendChild(renderJsonTree(child)));
+  details.append(summary, children);
+  return details;
+}
+
+function buildResponseBodySection(resp) {
+  const section = document.createElement('div');
+  section.className = 'detail-section';
+  const heading = document.createElement('h3');
+  heading.textContent = 'Тело ответа';
+  section.appendChild(heading);
+
+  const rawText = responseToText(resp.data);
+  const prettyText = prettyResponseText(resp.data);
+  const json = isJsonData(resp.data);
+  const tree = json ? buildJsonNodes(parseJsonData(resp.data)) : null;
+
+  const toolbar = document.createElement('div');
+  toolbar.className = 'response-toolbar';
+  const modes = document.createElement('div');
+  modes.className = 'response-modes';
+
+  let mode = json ? 'tree' : 'text';
+  const modeButtons = {};
+  const addMode = (id, label) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'response-mode-btn';
+    button.textContent = label;
+    button.classList.toggle('active', mode === id);
+    button.addEventListener('click', () => {
+      mode = id;
+      render();
+    });
+    modeButtons[id] = button;
+    modes.appendChild(button);
+  };
+  if (json) addMode('tree', 'Дерево');
+  addMode('text', 'Текст');
+  addMode('raw', 'Raw');
+
+  const searchWrap = document.createElement('label');
+  searchWrap.className = 'response-search';
+  const searchIcon = document.createElement('span');
+  searchIcon.className = 'response-search-icon';
+  searchIcon.textContent = '⌕';
+  const searchInput = document.createElement('input');
+  searchInput.type = 'search';
+  searchInput.placeholder = 'Поиск в ответе';
+  const searchCount = document.createElement('span');
+  searchCount.className = 'response-search-count';
+  searchWrap.append(searchIcon, searchInput, searchCount);
+
+  const downloadBtn = document.createElement('button');
+  downloadBtn.type = 'button';
+  downloadBtn.className = 'secondary response-download';
+  downloadBtn.textContent = '⇩ Скачать';
+  downloadBtn.addEventListener('click', async () => {
+    if (!window.api.saveResponseFile) return;
+    const text = mode === 'tree' ? prettyText : mode === 'raw' ? rawText : prettyText;
+    try {
+      const result = await window.api.saveResponseFile(text, responseFileName(resp));
+      if (result?.success) toast('Ответ сохранён', 'success', 2500);
+      else if (result?.error) toast('Не удалось сохранить: ' + result.error, 'error');
+    } catch (e) {
+      toast('Не удалось сохранить: ' + e.message, 'error');
+    }
+  });
+
+  toolbar.append(modes, searchWrap, downloadBtn);
+
+  const viewer = document.createElement('div');
+  viewer.className = 'response-viewer';
+  section.append(toolbar, viewer);
+
+  const render = () => {
+    Object.entries(modeButtons).forEach(([id, button]) => button.classList.toggle('active', id === mode));
+    viewer.innerHTML = '';
+    if (mode === 'tree' && tree) {
+      viewer.appendChild(renderJsonTree(tree));
+      searchCount.textContent = '';
+      return;
+    }
+    const text = mode === 'raw' ? rawText : prettyText;
+    if (searchInput.value) {
+      viewer.innerHTML = `<pre class="response-text">${highlightText(text, searchInput.value)}</pre>`;
+      searchCount.textContent = pluralizeMatches(countMatches(text, searchInput.value));
+    } else {
+      viewer.innerHTML = `<pre class="response-text">${escapeHtml(text)}</pre>`;
+      searchCount.textContent = '';
+    }
+  };
+
+  searchInput.addEventListener('input', () => {
+    if (mode === 'tree') mode = 'text';
+    render();
+  });
+
+  render();
+  return section;
+}
+
 function buildDetailContent({ responseData, error, item, stepName, url, requestBody, requestHeaders }) {
   if (typeof requestHeaders === 'string' && requestHeaders.trim()) {
     try {
@@ -4883,63 +6132,103 @@ function buildDetailContent({ responseData, error, item, stepName, url, requestB
       requestHeaders = { raw: requestHeaders };
     }
   }
-  let html = '';
+  requestHeaders = maskHeaders(requestHeaders);
+
+  let resp = null;
   if (responseData && responseData !== 'null' && responseData !== 'undefined') {
     try {
-      const resp = JSON.parse(responseData);
-      const st = resp.status || '';
-      const cls = st >= 200 && st < 300 ? 'success' : 'error';
-      html += `<div class="detail-section"><h3>Статус</h3><span class="detail-status ${cls}">${escapeHtml(String(st))} ${escapeHtml(resp.statusText || '')}</span></div>`;
-      html += `<div class="detail-section"><h3>Общая информация</h3>`;
-      if (item)
-        html += `<div class="detail-field"><div class="detail-field-label">Элемент</div><div class="detail-field-value">${escapeHtml(item)}</div></div>`;
-      if (stepName)
-        html += `<div class="detail-field"><div class="detail-field-label">Шаг</div><div class="detail-field-value">${escapeHtml(stepName)}</div></div>`;
-      if (resp.url || url) {
-        const u = resp.url || url;
-        html += `<div class="detail-field"><div class="detail-field-label">URL</div><div class="detail-field-value">${escapeHtml(u)}<button class="copy-btn" data-copy="${escapeHtml(u)}">📋 Копировать</button></div></div>`;
-      }
-      html += `</div>`;
-      if (requestHeaders && Object.keys(requestHeaders).length)
-        html += `<div class="detail-section"><h3>Заголовки запроса</h3><div class="detail-field-value">${formatJsonBlock(requestHeaders)}<button class="copy-btn" data-copy="${escapeHtml(JSON.stringify(requestHeaders, null, 2))}">📋 Копировать</button></div></div>`;
-      if (requestBody)
-        html += `<div class="detail-section"><h3>Тело запроса</h3><div class="detail-field-value">${formatJsonBlock(requestBody)}<button class="copy-btn" data-copy="${escapeHtml(typeof requestBody === 'string' ? requestBody : JSON.stringify(requestBody))}">📋 Копировать</button></div></div>`;
-      if (resp.headers)
-        html += `<div class="detail-section"><h3>Заголовки ответа</h3><div class="detail-field-value">${formatJsonBlock(resp.headers)}<button class="copy-btn" data-copy="${escapeHtml(JSON.stringify(resp.headers, null, 2))}">📋 Копировать</button></div></div>`;
-      html += `<div class="detail-section"><h3>Тело ответа</h3><div class="detail-field-value">${formatJsonBlock(resp.data)}<button class="copy-btn" data-copy="${escapeHtml(JSON.stringify(resp.data, null, 2))}">📋 Копировать</button></div></div>`;
+      resp = JSON.parse(responseData);
     } catch {
-      html += `<div class="detail-section"><h3>Ответ</h3><div class="detail-field-value">${formatJsonBlock(responseData)}</div></div>`;
+      resp = null;
     }
-  } else html += `<div class="detail-section"><h3>Ответ</h3><div class="detail-field-value">Нет данных</div></div>`;
+  }
+
+  let html = '';
+  if (resp) {
+    const status = resp.status || '';
+    const statusClass = status >= 200 && status < 300 ? 'success' : 'error';
+    html += `<div class="detail-section"><h3>Статус</h3><span class="detail-status ${statusClass}">${escapeHtml(String(status))} ${escapeHtml(resp.statusText || '')}</span></div>`;
+    html += `<div class="detail-section"><h3>Общая информация</h3>`;
+    if (item)
+      html += `<div class="detail-field"><div class="detail-field-label">Элемент</div><div class="detail-field-value">${escapeHtml(item)}</div></div>`;
+    if (stepName)
+      html += `<div class="detail-field"><div class="detail-field-label">Шаг</div><div class="detail-field-value">${escapeHtml(stepName)}</div></div>`;
+    const requestUrl = resp.url || url;
+    if (requestUrl) {
+      const displayUrl = maskUrl(requestUrl);
+      html += `<div class="detail-field"><div class="detail-field-label">URL</div><div class="detail-field-value">${escapeHtml(displayUrl)}<button class="copy-btn" data-copy="${escapeHtml(displayUrl)}">📋 Копировать</button></div></div>`;
+    }
+    if (resp.finalUrl && resp.finalUrl !== requestUrl) {
+      const displayFinalUrl = maskUrl(resp.finalUrl);
+      html += `<div class="detail-field"><div class="detail-field-label">Финальный URL</div><div class="detail-field-value">${escapeHtml(displayFinalUrl)}<button class="copy-btn" data-copy="${escapeHtml(displayFinalUrl)}">📋 Копировать</button></div></div>`;
+    }
+    const duration = Number(resp.durationMs);
+    if (Number.isFinite(duration) && duration > 0) {
+      html += `<div class="detail-field"><div class="detail-field-label">Время ответа</div><div class="detail-field-value">${escapeHtml(formatDuration(duration))}</div></div>`;
+    }
+    const size = Number(resp.sizeBytes);
+    if (Number.isFinite(size) && size >= 0) {
+      html += `<div class="detail-field"><div class="detail-field-label">Размер ответа</div><div class="detail-field-value">${escapeHtml(formatBytes(size))}</div></div>`;
+    }
+    const redirects = Number(resp.redirectCount) || 0;
+    if (redirects > 0) {
+      html += `<div class="detail-field"><div class="detail-field-label">Редиректы</div><div class="detail-field-value">${redirects}</div></div>`;
+    }
+    html += `</div>`;
+
+    if (Array.isArray(resp.tests) && resp.tests.length > 0) {
+      const passedTests = resp.tests.filter((test) => test.passed).length;
+      html += `<div class="detail-section"><h3>Тесты (${passedTests}/${resp.tests.length})</h3><div class="test-list">`;
+      resp.tests.forEach((test) => {
+        html += `<div class="test-row ${test.passed ? 'test-pass' : 'test-fail'}"><span class="test-icon">${test.passed ? '✓' : '✗'}</span><span class="test-name">${escapeHtml(test.name || 'Test')}</span>${test.passed ? '' : `<span class="test-error">${escapeHtml(test.error || '')}</span>`}</div>`;
+      });
+      html += `</div></div>`;
+    }
+
+    if (requestHeaders && Object.keys(requestHeaders).length) {
+      html += `<div class="detail-section"><h3>Заголовки запроса</h3><div class="detail-field-value">${formatJsonBlock(requestHeaders)}<button class="copy-btn" data-copy="${escapeHtml(JSON.stringify(requestHeaders, null, 2))}">📋 Копировать</button></div></div>`;
+    }
+    if (requestBody) {
+      html += `<div class="detail-section"><h3>Тело запроса</h3><div class="detail-field-value">${formatJsonBlock(requestBody)}<button class="copy-btn" data-copy="${escapeHtml(typeof requestBody === 'string' ? requestBody : JSON.stringify(requestBody))}">📋 Копировать</button></div></div>`;
+    }
+    if (resp.headers && Object.keys(resp.headers).length) {
+      const safeResponseHeaders = maskHeaders(resp.headers);
+      html += `<div class="detail-section"><h3>Заголовки ответа</h3><div class="detail-field-value">${formatJsonBlock(safeResponseHeaders)}<button class="copy-btn" data-copy="${escapeHtml(JSON.stringify(safeResponseHeaders, null, 2))}">📋 Копировать</button></div></div>`;
+    }
+  } else if (responseData && responseData !== 'null' && responseData !== 'undefined') {
+    html += `<div class="detail-section"><h3>Ответ</h3><div class="detail-field-value">${formatJsonBlock(responseData)}</div></div>`;
+  } else {
+    html += `<div class="detail-section"><h3>Ответ</h3><div class="detail-field-value">Нет данных</div></div>`;
+  }
+
   if (error) {
     html += `<div class="detail-section"><h3>Ошибка</h3><div class="detail-field-value" style="color:var(--danger);">${escapeHtml(error)}`;
     try {
-      if (responseData) {
-        const p = JSON.parse(responseData);
-        if (p.data?.errors?.[0]) {
-          const s = p.data.errors[0];
-          html += `<br><br><strong>Детали от сервера:</strong><br><strong>Статус:</strong> ${escapeHtml(s.status || '')}<br><strong>Заголовок:</strong> ${escapeHtml(s.title || '')}`;
-          if (s.detail) html += `<br><strong>Описание:</strong> ${escapeHtml(s.detail)}<br>`;
-        }
+      if (resp?.data?.errors?.[0]) {
+        const detail = resp.data.errors[0];
+        html += `<br><br><strong>Детали от сервера:</strong><br><strong>Статус:</strong> ${escapeHtml(detail.status || '')}<br><strong>Заголовок:</strong> ${escapeHtml(detail.title || '')}`;
+        if (detail.detail) html += `<br><strong>Описание:</strong> ${escapeHtml(detail.detail)}<br>`;
       }
     } catch {
       /* ignore */
     }
     html += `</div></div>`;
   }
+
   detailContent.innerHTML = html;
+  if (resp) detailContent.appendChild(buildResponseBodySection(resp));
+
   detailContent.querySelectorAll('[data-copy]').forEach((btn) => {
     btn.onclick = () => {
-      const t = btn.getAttribute('data-copy');
-      navigator.clipboard.writeText(t).then(() => {
-        const o = btn.textContent;
+      const text = btn.getAttribute('data-copy');
+      navigator.clipboard.writeText(text).then(() => {
+        const original = btn.textContent;
         btn.textContent = '✓ Скопировано';
-        setTimeout(() => (btn.textContent = o), 2000);
+        setTimeout(() => (btn.textContent = original), 2000);
       });
     };
   });
 }
-
 // ================== Global History ==================
 let globalHistoryRenderToken = 0;
 
@@ -5419,14 +6708,12 @@ tabBtns.forEach((b) => {
 
 function readDataFile() {
   return new Promise((res, rej) => {
-    const pastedJson = runnerJsonInput?.value.trim();
-    if (pastedJson) {
+    const pastedData = runnerJsonInput?.value.trim();
+    if (pastedData) {
       try {
-        const items = cachedJsonParse(pastedJson);
-        if (!Array.isArray(items)) rej(new Error('Ожидается JSON-массив'));
-        else res(items);
+        res(parseDataText(pastedData));
       } catch (err) {
-        rej(new Error('Ошибка JSON в поле раннера: ' + err.message));
+        rej(new Error('Данные раннера: ' + err.message));
       }
       return;
     }
@@ -5439,11 +6726,9 @@ function readDataFile() {
     const r = new FileReader();
     r.onload = (e) => {
       try {
-        const it = cachedJsonParse(e.target.result);
-        if (!Array.isArray(it)) rej(new Error('Ожидается массив'));
-        else res(it);
+        res(parseDataText(e.target.result, { fileName: f.name }));
       } catch (err) {
-        rej(new Error('Ошибка JSON: ' + err.message));
+        rej(new Error('Файл: ' + err.message));
       }
     };
     r.onerror = () => rej(new Error('Ошибка чтения'));
@@ -5709,6 +6994,13 @@ const HOTKEYS = [
     run: () => manageEnvBtnGlobal?.click(),
   },
   {
+    combo: 'Mod+K',
+    group: 'Интерфейс',
+    label: 'Палитра команд',
+    allowInModal: true,
+    run: () => toggleCommandPalette(),
+  },
+  {
     combo: 'F1',
     group: 'Интерфейс',
     label: 'Показать / скрыть список горячих клавиш',
@@ -5791,6 +7083,7 @@ if (hotkeysBtn)
 if (closeHotkeysModalBtn) closeHotkeysModalBtn.addEventListener('click', closeHotkeysModal);
 // Пункт меню Electron "Помощь → Горячие клавиши"
 if (window.api?.onShowHotkeys) window.api.onShowHotkeys(() => openHotkeysModal());
+if (window.api?.onMenuExportDiagnostics) window.api.onMenuExportDiagnostics(() => exportDiagnostics());
 
 function topActiveModal() {
   const modals = Array.from(document.querySelectorAll('.modal.active'));
@@ -5910,8 +7203,90 @@ const bodyObs = new MutationObserver((mutations) => {
 });
 bodyObs.observe(document.body, { childList: true });
 
+function setupAccessibility() {
+  document.querySelectorAll('button[title]').forEach((button) => {
+    if (!button.getAttribute('aria-label')) button.setAttribute('aria-label', button.title);
+  });
+  document.querySelectorAll('input[placeholder], textarea[placeholder]').forEach((field) => {
+    if (!field.getAttribute('aria-label') && !field.labels?.length) field.setAttribute('aria-label', field.placeholder);
+  });
+
+  const modals = [...document.querySelectorAll('.modal')];
+  let lastFocused = null;
+  modals.forEach((modal, index) => {
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.setAttribute('aria-hidden', modal.classList.contains('active') ? 'false' : 'true');
+    const heading = modal.querySelector('.modal-header, h3');
+    if (heading) {
+      if (!heading.id) heading.id = `modal-title-${index}`;
+      modal.setAttribute('aria-labelledby', heading.id);
+    }
+  });
+
+  const observer = new MutationObserver((mutations) => {
+    mutations.forEach((mutation) => {
+      const modal = mutation.target;
+      if (!modal.classList.contains('modal')) return;
+      const active = modal.classList.contains('active');
+      modal.setAttribute('aria-hidden', active ? 'false' : 'true');
+      if (active) {
+        if (!lastFocused) lastFocused = document.activeElement;
+        setTimeout(() => {
+          if (!modal.classList.contains('active')) return;
+          const focusable = modal.querySelector(
+            'input:not([type="hidden"]):not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+          );
+          focusable?.focus();
+        }, 60);
+      } else if (lastFocused) {
+        const restore = lastFocused;
+        lastFocused = null;
+        if (document.contains(restore)) setTimeout(() => restore.focus(), 0);
+      }
+    });
+  });
+  modals.forEach((modal) => observer.observe(modal, { attributes: true, attributeFilter: ['class'] }));
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Tab') return;
+    const modal = document.querySelector('.modal.active');
+    if (!modal) return;
+    const nodes = [
+      ...modal.querySelectorAll(
+        'input:not([type="hidden"]):not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+      ),
+    ].filter((element) => element.offsetParent !== null || element === document.activeElement);
+    if (nodes.length === 0) return;
+    const first = nodes[0];
+    const last = nodes[nodes.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  });
+}
+
+setupAccessibility();
+
+document.getElementById('languageToggleBtn')?.addEventListener('click', () => {
+  const next = getLocale() === 'ru' ? 'en' : 'ru';
+  if (!setLocale(next)) return;
+  updateStatusBar();
+  setStatusBarRunner(runnerRunActive ? t('status.runnerRunning') : t('status.runnerReady'));
+  setStatusBarLast(lastStatusBarText);
+  toast(t('common.languageChanged', { language: next.toUpperCase() }), 'info', 1500);
+});
+
 // Init
+initI18n();
 renderAppVersion();
 initUpdateUi();
 loadData();
 showEmptyState();
+updateStatusBar();
+setStatusBarRunner(t('status.runnerReady'));
+setStatusBarLast('—');

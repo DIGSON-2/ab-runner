@@ -5,7 +5,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta http-equiv="Content-Security-Policy"
-        content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline';">
+        content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss: http: https:;">
     <title>AB Runner</title>
     <link rel="stylesheet" href="style.css">
 
@@ -50,12 +50,13 @@
 </head>
 
 <body>
+<a class="skip-link" href="#mainContent">Перейти к содержимому</a>
     <div class="app-container">
         <!-- Кнопка вызова панели -->
         <button id="sidebarToggleBtn" class="sidebar-toggle-btn">☰</button>
 
         <!-- Боковая панель -->
-        <aside id="sidebar" class="sidebar">
+        <aside id="sidebar" class="sidebar" aria-label="Коллекции запросов">
             <div class="sidebar-header">
                 <div class="sidebar-brand">
                     <span class="sidebar-brand-mark">⚡</span>
@@ -63,10 +64,10 @@
                     <small id="appVersionBadge" class="app-version-badge"></small>
                 </div>
                 <div class="sidebar-header-actions">
-                    <button id="newRootCollectionBtn" class="sidebar-icon-btn" title="Новый запрос (Ctrl+N)">＋</button>
-                    <button id="newFolderBtn" class="sidebar-icon-btn" title="Новая папка">📁</button>
+                    <button id="newRootCollectionBtn" class="sidebar-icon-btn" title="Новый запрос (Ctrl+N)" data-i18n-title="sidebar.newRequest">＋</button>
+                    <button id="newFolderBtn" class="sidebar-icon-btn" title="Новая папка" data-i18n-title="sidebar.newFolder">📁</button>
                     <div class="functions-dropdown">
-                        <button id="sidebarFunctionsBtn" class="sidebar-icon-btn" title="Ещё">⋯</button>
+                        <button id="sidebarFunctionsBtn" class="sidebar-icon-btn" title="Ещё" data-i18n-title="sidebar.more">⋯</button>
                         <div id="sidebarFunctionsMenu" class="sidebar-functions-menu">
                             <div class="global-toolbar">
                                 <button id="globalJsonGeneratorBtn" title="Создать JSON">{} JSON</button>
@@ -78,6 +79,9 @@
                                         <button id="importFolderBtn">📁 Выбрать папку</button>
                                     </div>
                                 </div>
+                                <button id="importOpenApiBtn" title="Импорт OpenAPI/Swagger">⇧ OpenAPI</button>
+                                <button id="webSocketBtn" title="WebSocket-клиент">🔌 WebSocket</button>
+                                <button id="grpcBtn" title="gRPC unary-вызов">🛰 gRPC</button>
 
                                 <button id="scriptLabBtn" title="Создать script-запрос">⚙ Script</button>
                                 <button id="hotkeysBtn" title="Горячие клавиши (F1)">⌨ Клавиши</button>
@@ -97,7 +101,7 @@
 
             <div class="sidebar-search">
                 <span class="sidebar-search-icon">⌕</span>
-                <input type="text" id="searchInput" placeholder="Поиск коллекций">
+                <input type="text" id="searchInput" placeholder="Поиск коллекций" data-i18n-placeholder="sidebar.search">
             </div>
 
             <div class="sidebar-section-header">
@@ -121,7 +125,7 @@
         <div id="resizer" class="resizer"></div>
 
         <!-- Основная область -->
-        <main class="main">
+        <main class="main" id="mainContent" tabindex="-1">
             <!-- Открытые запросы -->
             <div id="workspaceTabsBar" class="workspace-tabs-bar">
                 <span id="workspaceTabsTitle" class="workspace-tabs-title">Открытые запросы 0/10</span>
@@ -177,28 +181,38 @@
                                 <div class="file-input-wrapper">
                                     <label class="file-input-button">
                                         📂 Выберите файл
-                                        <input type="file" id="dataFileInput" accept=".json">
+                                        <input type="file" id="dataFileInput" accept=".json,.jsonl,.ndjson,.csv,.txt">
                                     </label>
                                     <span id="selectedFileName" class="file-name">Файл не выбран</span>
                                 </div>
                                 <div class="runner-data-summary">
-                                    <button id="openRunnerDataDrawerBtn" class="runner-data-open-btn" type="button">Данные раннера</button>
+                                    <button id="openRunnerDataDrawerBtn" class="runner-data-open-btn" type="button" data-i18n="runner.data">Данные раннера</button>
                                     <span id="runnerJsonStatus" class="runner-json-status" data-ready="false">JSON не вставлен</span>
                                 </div>
-                                <textarea id="runnerJsonInput" class="runner-json-input" placeholder="Или вставьте JSON-массив прямо сюда"></textarea>
+                                <textarea id="runnerJsonInput" class="runner-json-input" placeholder="Или вставьте JSON, CSV или JSONL"></textarea>
                             </div>
 
                             <div class="run-bar-delay">
                                 <label>
-                                    ⏱ Задержка (мс):
+                                    <span data-i18n="runner.delay">⏱ Задержка (мс):</span>
                                     <input type="number" id="delayInput" value="0" min="0">
                                 </label>
+                            </div>
+                            <div class="run-bar-delay">
+                                <label>
+                                    <span data-i18n="runner.parallel">⚡ Параллельно:</span>
+                                    <input type="number" id="concurrencyInput" value="1" min="1" max="10">
+                                </label>
+                            </div>
+                            <div class="run-bar-delay run-bar-option">
+                                <label><input type="checkbox" id="stopOnErrorInput"> <span data-i18n="runner.stopOnError">Стоп при ошибке</span></label>
                             </div>
                         </div>
 
                         <div class="run-bar-right">
-                            <button id="runCollectionBtn">▶ Запустить</button>
-                            <button id="stopCollectionBtn" class="danger" style="display: none;">⏹ Остановить</button>
+                            <button id="showRunnerResultsBtn" class="secondary" style="display: none;" title="Показать результаты последнего запуска" data-i18n="runner.results" data-i18n-title="runner.showResultsTitle">Результаты</button>
+                            <button id="runCollectionBtn" data-i18n="runner.run">▶ Запустить</button>
+                            <button id="stopCollectionBtn" class="danger" style="display: none;" data-i18n="runner.stop">⏹ Остановить</button>
                         </div>
                     </div>
 
@@ -208,18 +222,21 @@
                 </div>
 
                 <div class="tabs local-history-tabs" style="display: none;">
-                    <button class="tab-btn active" data-tab="runner">Раннер</button>
-                    <button class="tab-btn" data-tab="history">История</button>
+                    <button class="tab-btn active" data-tab="runner" data-i18n="runner.tab">Раннер</button>
+                    <button class="tab-btn" data-tab="history" data-i18n="runner.historyTab">История</button>
                 </div>
 
                 <!-- Вкладка Раннер -->
                 <div id="runnerTab" class="context-runner-panel" style="display: none;">
                     <div class="context-runner-header">
                         <div>
-                            <strong>Результаты запуска</strong>
+                            <strong data-i18n="runner.runResults">Результаты запуска</strong>
                             <span>Двойной клик по строке откроет детали. Полная история сохраняется отдельно.</span>
                         </div>
                         <div class="context-runner-actions">
+                            <button id="exportRunnerReportJsonBtn" class="secondary" title="Скачать отчёт в JSON" data-i18n="runner.reportJson" data-i18n-title="runner.reportJsonTitle">Отчёт JSON</button>
+                            <button id="exportRunnerReportCsvBtn" class="secondary" title="Скачать отчёт в CSV" data-i18n="runner.reportCsv" data-i18n-title="runner.reportCsvTitle">CSV</button>
+                            <button id="rerunFailedBtn" class="secondary" title="Повторить только элементы с ошибками" data-i18n="runner.failed" data-i18n-title="runner.failedTitle">↻ Упавшие</button>
                             <button id="openHistoryFromRunnerBtn" class="secondary">История</button>
                             <button id="hideRunnerResultsBtn" class="secondary">Скрыть</button>
                         </div>
@@ -280,6 +297,64 @@
     </div>
 
     <!-- Модалка: Детали ответа -->
+    <div id="grpcModal" class="modal">
+        <div class="modal-content grpc-modal">
+            <div class="modal-sticky-header">
+                <h3 class="modal-header">🛰 gRPC unary</h3>
+                <button id="closeGrpcModalBtn" class="modal-close-icon" title="Закрыть">✕</button>
+            </div>
+            <div class="grpc-body">
+                <div class="grpc-row">
+                    <input type="text" id="grpcUrlInput" placeholder="localhost:50051">
+                    <label class="grpc-checkbox"><input type="checkbox" id="grpcTlsInput"> TLS</label>
+                    <button id="grpcInvokeBtn" class="primary">Вызвать</button>
+                    <span id="grpcStatus" class="grpc-status"></span>
+                </div>
+                <input type="text" id="grpcMethodInput" placeholder="helloworld.Greeter/SayHello">
+                <div class="grpc-grid">
+                    <div class="grpc-column">
+                        <div class="grpc-label-row">
+                            <span>.proto</span>
+                            <button id="grpcLoadProtoBtn" class="secondary">Загрузить файл</button>
+                        </div>
+                        <textarea id="grpcProtoInput" spellcheck="false" placeholder="syntax = &quot;proto3&quot;;&#10;package helloworld;&#10;service Greeter { rpc SayHello (HelloRequest) returns (HelloReply); }"></textarea>
+                    </div>
+                    <div class="grpc-column">
+                        <span>.proto JSON-сообщение</span>
+                        <textarea id="grpcMessageInput" spellcheck="false" placeholder="{ &quot;name&quot;: &quot;Alex&quot; }"></textarea>
+                    </div>
+                </div>
+                <span>Metadata (key: value, по одной на строку)</span>
+                <textarea id="grpcMetadataInput" class="grpc-metadata" spellcheck="false" placeholder="authorization: Bearer token"></textarea>
+                <pre id="grpcResponse" class="grpc-response"></pre>
+                <input type="file" id="grpcProtoFileInput" accept=".proto" style="display: none">
+            </div>
+        </div>
+    </div>
+
+    <div id="webSocketModal" class="modal">
+        <div class="modal-content ws-modal">
+            <div class="modal-sticky-header">
+                <h3 class="modal-header">🔌 WebSocket</h3>
+                <button id="closeWebSocketModalBtn" class="modal-close-icon" title="Закрыть">✕</button>
+            </div>
+            <div class="ws-body">
+                <div class="ws-toolbar">
+                    <input type="text" id="webSocketUrlInput" placeholder="wss://echo.websocket.events">
+                    <button id="webSocketConnectBtn" class="primary">Подключиться</button>
+                    <button id="webSocketDisconnectBtn">Отключить</button>
+                </div>
+                <div id="webSocketStatus" class="ws-status">Не подключено</div>
+                <div id="webSocketLog" class="ws-log" aria-live="polite"></div>
+                <div class="ws-send-row">
+                    <input type="text" id="webSocketMessageInput" placeholder="Сообщение">
+                    <button id="webSocketSendBtn">Отправить</button>
+                    <button id="webSocketClearBtn">Очистить</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <div id="detailModal" class="modal">
         <div class="detail-modal-content">
             <div class="detail-header">
@@ -615,6 +690,22 @@ return response.data;</textarea>
     <button id="globalHistoryBtn" class="global-history-btn" title="Глобальная история">📜 История</button>
 
     <script type="module" src="src/renderer/app.js"></script>
+    <!-- Палитра команд Ctrl+K -->
+    <div id="commandPalette" class="command-palette" aria-hidden="true">
+        <div class="command-palette-backdrop"></div>
+        <div class="command-palette-box">
+            <input id="commandPaletteInput" type="text" placeholder="Куда перейти? Коллекция, действие…" autocomplete="off">
+            <div id="commandPaletteList" class="command-palette-list"></div>
+        </div>
+    </div>
+
+    <!-- Отмена последнего удаления -->
+    <div id="undoBar" class="undo-bar" hidden>
+        <span id="undoBarText"></span>
+        <button id="undoBarBtn" type="button">Отменить</button>
+        <button id="undoBarCloseBtn" type="button" class="undo-bar-close" title="Закрыть">✕</button>
+    </div>
+    <input type="file" id="openApiFileInput" accept=".json,.yaml,.yml" multiple style="display: none">
     <!-- Автообновление: показывается только когда есть что скачать/установить -->
     <div id="updateBanner" class="update-banner" hidden>
         <div class="update-banner-head">
@@ -627,6 +718,15 @@ return response.data;</textarea>
             <button id="installUpdateBtn" style="display: none;">Установить</button>
         </div>
     </div>
+    <footer id="statusBar" class="status-bar" role="status" aria-live="polite" aria-label="Статус приложения">
+        <span id="statusBarEnv" class="status-item">ENV: —</span>
+        <span id="statusBarCollection" class="status-item">Коллекция: —</span>
+        <span id="statusBarRunner" class="status-item">Runner: готов</span>
+        <span id="statusBarLast" class="status-item">Последний: —</span>
+        <button id="languageToggleBtn" class="status-lang" type="button" title="Язык" aria-label="Язык">RU</button>
+        <span class="status-spacer"></span>
+        <span id="statusBarCounts" class="status-item"></span>
+    </footer>
 </body>
 
 </html>

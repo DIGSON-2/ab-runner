@@ -101,3 +101,45 @@ describe('classifyScriptResult', () => {
     expect(classifyScriptResult(undefined)).toBe('ok');
   });
 });
+
+describe('pm.test assertions', () => {
+  test('collects passed and failed named tests', async () => {
+    const result = await executeScript(
+      `
+      pm.test('status is 200', () => pm.expect(200).to.equal(200));
+      pm.test('body has id', () => pm.expect({ id: 1 }).to.have.property('id'));
+      pm.test('wrong value', () => pm.expect(1).to.equal(2));
+      pm.test('negation works', () => pm.expect(1).to.not.equal(2));
+      pm.test('range works', () => pm.expect(5).to.be.above(3).below(10));
+      `,
+      { env: {} },
+    );
+
+    expect(result.success).toBe(true);
+    expect(result.tests).toEqual([
+      { name: 'status is 200', passed: true, error: '' },
+      { name: 'body has id', passed: true, error: '' },
+      { name: 'wrong value', passed: false, error: 'Assertion failed: 1 !== 2' },
+      { name: 'negation works', passed: true, error: '' },
+      { name: 'range works', passed: true, error: '' },
+    ]);
+  });
+
+  test('a failed test does not abort the script', async () => {
+    const result = await executeScript(
+      `
+      pm.test('math', () => pm.expect(1).to.equal(2));
+      pm.env.set('after', 'yes');
+      `,
+      { env: {} },
+    );
+    expect(result.success).toBe(true);
+    expect(result.env.after).toBe('yes');
+    expect(result.tests[0].passed).toBe(false);
+  });
+
+  test('returns an empty tests array for an empty script', async () => {
+    const result = await executeScript('', { env: {} });
+    expect(result.tests).toEqual([]);
+  });
+});

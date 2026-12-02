@@ -7,6 +7,14 @@ const FormData = require('form-data');
 const { repairJsonText } = require('./strings');
 const { replacePlaceholders } = require('./placeholders');
 const { buildHeaders } = require('./auth');
+const { applyPathParams } = require('./pathParams');
+
+// Сначала подставляем env/данные, затем path-переменные (:id); кодируется
+// только сегмент пути, query и hash не затрагиваются.
+function resolveStepUrl(step, item, env) {
+  const withPlaceholders = replacePlaceholders(step.url, item, env);
+  return applyPathParams(withPlaceholders, step.pathParams, (value) => replacePlaceholders(value, item, env));
+}
 
 function serializeRequestBody(data) {
   return typeof data === 'string' ? data : data == null ? null : JSON.stringify(data);
@@ -133,7 +141,7 @@ function buildRequestBody(step, item, env) {
 }
 
 function buildStepRequestState(step, item, env) {
-  const url = replacePlaceholders(step.url, item, env);
+  const url = resolveStepUrl(step, item, env);
   const { data, headers: bodyHeaders } = buildRequestBody(step, item, env);
   return {
     method: step.method || 'GET',
@@ -145,7 +153,7 @@ function buildStepRequestState(step, item, env) {
 
 // State handed to a pre-request script: headers/body are mutable and remembered.
 function buildStepScriptRequestState(step, item, env) {
-  const url = replacePlaceholders(step.url, item, env);
+  const url = resolveStepUrl(step, item, env);
   const initialBody = step.bodyType === 'raw' ? step.body || '' : undefined;
   const headers = buildHeaders(step, url, step.method, item, env);
   return {

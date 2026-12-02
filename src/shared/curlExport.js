@@ -3,6 +3,7 @@
 
 const { replacePlaceholders } = require('./placeholders');
 const { buildHeaders } = require('./auth');
+const { applyPathParams } = require('./pathParams');
 
 /**
  * POSIX shell single-quote quoting: 'it'\''s' for an apostrophe.
@@ -85,7 +86,7 @@ function collectBody(step, env) {
 function buildCurlCommand(step, env = {}) {
   const source = step && typeof step === 'object' ? step : {};
   const method = String(source.method || 'GET').toUpperCase();
-  const url = substitute(source.url || '', env);
+  const url = applyPathParams(substitute(source.url || '', env), source.pathParams, (value) => substitute(value, env));
   const headers = buildHeaders(source, url, method, {}, env || {});
 
   const lines = [`curl -X ${method} ${shellQuote(url)}`];
@@ -97,6 +98,13 @@ function buildCurlCommand(step, env = {}) {
     });
 
   collectBody(source, env).forEach((part) => lines.push(part));
+
+  // cURL по умолчанию не следует редиректам, а приложение — да.
+  if (source.followRedirects !== false) lines.push('-L');
+  if (source.proxyUrl) lines.push(`--proxy ${shellQuote(source.proxyUrl)}`);
+  if (source.clientCertPath) lines.push(`--cert ${shellQuote(source.clientCertPath)}`);
+  if (source.clientKeyPath) lines.push(`--key ${shellQuote(source.clientKeyPath)}`);
+  if (source.caPath) lines.push(`--cacert ${shellQuote(source.caPath)}`);
 
   if (source.insecure === true) lines.push('--insecure');
   const retries = Number(source.retries);

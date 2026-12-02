@@ -11,7 +11,7 @@ class ScriptExecutionError extends Error {
 
 async function executeScript(code, context, timeout = 5000) {
   if (!code || !code.trim()) {
-    return { success: true, result: null };
+    return { success: true, result: null, tests: [] };
   }
 
   return new Promise((resolve) => {
@@ -93,6 +93,7 @@ return (async () => {
                 result: asyncResult,
                 env: context.env,
                 request: context.request,
+                tests: pmApi.getTests(),
               });
             }
           })
@@ -100,7 +101,7 @@ return (async () => {
             if (!resolved) {
               resolved = true;
               clearTimeout(timeoutHandle2);
-              handleScriptError(err, resolve);
+              handleScriptError(err, resolve, pmApi.getTests ? pmApi.getTests() : []);
             }
           });
       } else {
@@ -112,6 +113,7 @@ return (async () => {
             result,
             env: context.env,
             request: context.request,
+            tests: pmApi.getTests(),
           });
         }
       }
@@ -119,13 +121,13 @@ return (async () => {
       if (!resolved) {
         resolved = true;
         clearTimeout(timeoutHandle2);
-        handleScriptError(err, resolve);
+        handleScriptError(err, resolve, pmApi.getTests ? pmApi.getTests() : []);
       }
     }
   });
 }
 
-function handleScriptError(err, resolve) {
+function handleScriptError(err, resolve, tests = []) {
   const errorMessage = err.message || String(err);
 
   // Check for control flow signals
@@ -134,6 +136,7 @@ function handleScriptError(err, resolve) {
       success: true,
       skipRequest: true,
       error: null,
+      tests,
     });
   }
 
@@ -143,6 +146,7 @@ function handleScriptError(err, resolve) {
       success: false,
       abortCollection: true,
       error: abortMessage,
+      tests,
     });
   }
 
@@ -151,6 +155,7 @@ function handleScriptError(err, resolve) {
     success: false,
     error: errorMessage,
     stack: err.stack,
+    tests,
   });
 }
 

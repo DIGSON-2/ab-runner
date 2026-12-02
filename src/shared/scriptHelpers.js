@@ -2,57 +2,96 @@
 // Postman-like API for pre/post request scripts
 
 class PMAssert {
-  constructor(value) {
+  constructor(value, negate = false) {
     this.value = value;
+    this.negate = negate;
+  }
+
+  get to() {
+    return this;
+  }
+
+  get be() {
+    return this;
+  }
+
+  get have() {
+    return this;
+  }
+
+  get not() {
+    return new PMAssert(this.value, !this.negate);
+  }
+
+  check(condition, message) {
+    const passed = this.negate ? !condition : condition;
+    if (!passed) throw new Error(message);
+    return this;
   }
 
   equal(expected) {
-    if (this.value !== expected) {
-      throw new Error(`Assertion failed: ${JSON.stringify(this.value)} !== ${JSON.stringify(expected)}`);
-    }
-    return this;
+    return this.check(
+      this.value === expected,
+      `Assertion failed: ${JSON.stringify(this.value)} !== ${JSON.stringify(expected)}`,
+    );
   }
 
   deepEqual(expected) {
-    if (JSON.stringify(this.value) !== JSON.stringify(expected)) {
-      throw new Error(`Deep assertion failed: ${JSON.stringify(this.value)} !== ${JSON.stringify(expected)}`);
-    }
-    return this;
+    return this.check(
+      JSON.stringify(this.value) === JSON.stringify(expected),
+      `Deep assertion failed: ${JSON.stringify(this.value)} !== ${JSON.stringify(expected)}`,
+    );
   }
 
   match(regex) {
-    if (!regex.test(String(this.value))) {
-      throw new Error(`Regex assertion failed: ${this.value} does not match ${regex}`);
-    }
-    return this;
+    return this.check(
+      regex.test(String(this.value)),
+      `Regex assertion failed: ${this.value} does not match ${regex}`,
+    );
   }
 
   includes(substring) {
-    if (!String(this.value).includes(substring)) {
-      throw new Error(`Includes assertion failed: ${this.value} does not include ${substring}`);
-    }
-    return this;
+    return this.check(
+      String(this.value).includes(substring),
+      `Includes assertion failed: ${this.value} does not include ${substring}`,
+    );
+  }
+
+  above(number) {
+    return this.check(Number(this.value) > Number(number), `Assertion failed: ${this.value} is not above ${number}`);
+  }
+
+  below(number) {
+    return this.check(Number(this.value) < Number(number), `Assertion failed: ${this.value} is not below ${number}`);
+  }
+
+  length(expected) {
+    return this.check(
+      this.value != null && this.value.length === expected,
+      `Assertion failed: length ${this.value?.length} !== ${expected}`,
+    );
+  }
+
+  property(name) {
+    return this.check(
+      this.value != null && Object.prototype.hasOwnProperty.call(this.value, name),
+      `Assertion failed: missing property ${name}`,
+    );
   }
 
   ok() {
-    if (!this.value) {
-      throw new Error(`Assertion failed: ${this.value} is not truthy`);
-    }
-    return this;
+    return this.check(Boolean(this.value), `Assertion failed: ${this.value} is not truthy`);
   }
 
   isArray() {
-    if (!Array.isArray(this.value)) {
-      throw new Error(`Assertion failed: ${this.value} is not an array`);
-    }
-    return this;
+    return this.check(Array.isArray(this.value), `Assertion failed: ${this.value} is not an array`);
   }
 
   isObject() {
-    if (typeof this.value !== 'object' || this.value === null || Array.isArray(this.value)) {
-      throw new Error(`Assertion failed: ${this.value} is not an object`);
-    }
-    return this;
+    return this.check(
+      typeof this.value === 'object' && this.value !== null && !Array.isArray(this.value),
+      `Assertion failed: ${this.value} is not an object`,
+    );
   }
 }
 
@@ -129,6 +168,7 @@ function createRequestApi(requestState = {}) {
 }
 
 function createPmApi(stepEnv = {}, callbacks = {}, requestState = {}, response = {}) {
+  const tests = [];
   const envApi = {
     get(name) {
       return stepEnv[name];
@@ -173,6 +213,23 @@ function createPmApi(stepEnv = {}, callbacks = {}, requestState = {}, response =
     // Assertions
     expect(value) {
       return new PMAssert(value);
+    },
+
+    // Postman-style named tests. Each callback is executed immediately; a
+    // thrown assertion marks the test as failed but does not abort the script.
+    test(name, callback) {
+      const label = String(name || 'Test');
+      try {
+        if (typeof callback !== 'function') throw new Error('pm.test requires a callback');
+        callback();
+        tests.push({ name: label, passed: true, error: '' });
+      } catch (e) {
+        tests.push({ name: label, passed: false, error: e.message || String(e) });
+      }
+    },
+
+    getTests() {
+      return tests;
     },
 
     // Control flow
