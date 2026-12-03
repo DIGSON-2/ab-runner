@@ -128,9 +128,9 @@
         <main class="main" id="mainContent" tabindex="-1">
             <!-- Открытые запросы -->
             <div id="workspaceTabsBar" class="workspace-tabs-bar">
-                <span id="workspaceTabsTitle" class="workspace-tabs-title">Открытые запросы 0/10</span>
+                <span id="workspaceTabsTitle" class="workspace-tabs-title" title="Открытые запросы">Открытые 0/10</span>
                 <label class="workspace-tabs-limit" title="Максимум открытых запросов сверху">
-                    Лимит
+                    <span class="workspace-tabs-limit-label">Лимит</span>
                     <input id="workspaceTabsLimitInput" type="number" min="1" max="30" value="10">
                 </label>
                 <div id="collectionTabs" class="collection-tabs"></div>
@@ -514,30 +514,61 @@ return response.data;</textarea>
         </div>
     </div>
 
-    <!-- Модалка: Генератор JSON -->
+    <!-- Модалка: Генератор JSON / списков -->
     <div id="jsonModal" class="modal">
         <div class="modal-content json-generator-modal">
             <div class="modal-sticky-header">
-                <h3 class="modal-header">🔧 Генератор JSON данных</h3>
+                <h3 class="modal-header">🔧 Генератор данных</h3>
                 <button id="closeModalBtn" class="modal-close-icon" title="Закрыть">✕</button>
             </div>
-            <p class="modal-description">Добавьте поля для генерации массива объектов. Отметьте "Константа" если
-                значение должно быть одинаковым во всех объектах.</p>
+            <div class="json-generator-body">
+            <p class="modal-description">Соберите JSON из полей или превратите список строк в готовый фрагмент: с экранированием, кавычками, запятыми и обёрткой в массив.</p>
 
-            <div id="fieldsContainer"></div>
+            <div class="json-mode-switch" role="tablist" aria-label="Режим генератора">
+                <button type="button" id="jsonModeFieldsBtn" class="json-mode-btn active" role="tab" aria-selected="true" aria-controls="jsonFieldsPanel">JSON из полей</button>
+                <button type="button" id="jsonModeListBtn" class="json-mode-btn" role="tab" aria-selected="false" aria-controls="jsonListPanel">Список значений</button>
+            </div>
 
-            <button id="addFieldBtn" class="btn-secondary add-field-btn">+ Добавить поле</button>
+            <div id="jsonFieldsPanel" class="json-mode-panel" role="tabpanel" aria-labelledby="jsonModeFieldsBtn">
+                <div id="fieldsContainer"></div>
+                <button id="addFieldBtn" class="btn-secondary add-field-btn">+ Добавить поле</button>
+            </div>
 
-            <div id="jsonPreview" style="display: none; margin-top: 20px;">
-                <label>Результат:</label>
+            <div id="jsonListPanel" class="json-mode-panel" role="tabpanel" aria-labelledby="jsonModeListBtn" hidden>
+                <div class="json-list-head">
+                    <label for="jsonListInput">Значения списка</label>
+                    <div class="json-list-head-actions">
+                        <span id="jsonListCount" class="json-list-count">0 строк</span>
+                        <button type="button" id="jsonListClearBtn" class="secondary json-list-clear">Очистить</button>
+                    </div>
+                </div>
+                <textarea id="jsonListInput" class="json-list-input" spellcheck="false" placeholder="0104607004633386215DnY=mB&#10;0104607004633386215WV)_AX&#10;0104607004633386215FYC3w+"></textarea>
+
+                <div class="json-list-options">
+                    <label class="checkbox-label"><input type="checkbox" id="jsonListEscape" checked><span>Экранировать</span></label>
+                    <label class="checkbox-label"><input type="checkbox" id="jsonListTrailingComma"><span>Запятая в конце</span></label>
+                    <label class="checkbox-label"><input type="checkbox" id="jsonListWrapArray"><span>Обернуть в [ ]</span></label>
+                    <div class="json-quote-group" role="radiogroup" aria-label="Кавычки вокруг значений">
+                        <span class="json-quote-label">Кавычки:</span>
+                        <label><input type="radio" name="jsonListQuote" value="double" checked><span>Двойные</span></label>
+                        <label><input type="radio" name="jsonListQuote" value="single"><span>Одинарные</span></label>
+                        <label><input type="radio" name="jsonListQuote" value="none"><span>Без кавычек</span></label>
+                    </div>
+                </div>
+                <p id="jsonListHint" class="json-form-hint">По одному значению на строку. Пустые строки пропускаются.</p>
+            </div>
+
+            <div id="jsonPreview" class="json-preview" style="display: none;">
+                <label id="jsonPreviewLabel">Результат:</label>
                 <pre id="jsonPreviewContent"></pre>
+            </div>
             </div>
 
             <div class="modal-actions">
                 <button id="copyJsonBtn" class="btn-secondary" style="display: none;">📋 Копировать</button>
                 <button id="sendJsonToRunnerBtn" class="btn-secondary" style="display: none;">В раннер</button>
                 <button id="saveJsonBtn" class="btn-primary" style="display: none;">💾 Сохранить в файл</button>
-                <button id="generateJsonBtn" class="btn-primary">🎲 Сгенерировать</button>
+                <button id="generateJsonBtn" class="btn-primary">⚙ Сформировать</button>
             </div>
         </div>
     </div>

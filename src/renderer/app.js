@@ -34,6 +34,7 @@ import { parseDataText } from './dataImport.js';
 import { filterCommandItems, clampContextMenuPosition, movePaletteSelection } from './palette.js';
 import { summarizeResults, summarizeTests, buildRunnerReport, reportToCsv, selectFailedItems, reportFileName } from './runnerReport.js';
 import { formatJSON, parseJsonValue, repairJsonText, stripJsonCommentsForFormat } from './jsonFormat.js';
+import { buildValueList, listLineCount } from './jsonList.js';
 import { parseCurl } from './curlParser.js';
 import { countPostmanRequests } from './postman.js';
 import * as dom from './dom.js';
@@ -1228,8 +1229,6 @@ environmentSelect.addEventListener('change', () => {
   updateStatusBar();
   debouncedSave();
   renderRightPanel();
-  const selected = environmentSelect.options[environmentSelect.selectedIndex];
-  toast(`Окружение: ${selected ? selected.text : 'No Environment'}`, 'info', 1500);
 });
 
 if (platformSelect)
@@ -3342,7 +3341,7 @@ function renderTabs() {
   limitOpenTabs();
 
   if (workspaceTabsTitle) {
-    workspaceTabsTitle.textContent = `Открытые запросы ${openTabs.length}/${openTabsLimit}`;
+    workspaceTabsTitle.textContent = `Открытые ${openTabs.length}/${openTabsLimit}`;
   }
 
   if (openTabs.length === 0) {
@@ -6378,6 +6377,102 @@ function openJsonGenerator() {
   if (fieldsContainer.children.length === 0) addFieldBtn.click();
 }
 
+const jsonModeFieldsBtn = document.getElementById('jsonModeFieldsBtn');
+const jsonModeListBtn = document.getElementById('jsonModeListBtn');
+const jsonFieldsPanel = document.getElementById('jsonFieldsPanel');
+const jsonListPanel = document.getElementById('jsonListPanel');
+const jsonListInput = document.getElementById('jsonListInput');
+const jsonListCount = document.getElementById('jsonListCount');
+const jsonListClearBtn = document.getElementById('jsonListClearBtn');
+const jsonListEscape = document.getElementById('jsonListEscape');
+const jsonListTrailingComma = document.getElementById('jsonListTrailingComma');
+const jsonListWrapArray = document.getElementById('jsonListWrapArray');
+const jsonListHint = document.getElementById('jsonListHint');
+const jsonPreviewLabel = document.getElementById('jsonPreviewLabel');
+
+let jsonGeneratorMode = 'fields';
+
+function jsonListWord(count) {
+  const mod10 = count % 10;
+  const mod100 = count % 100;
+  if (mod10 === 1 && mod100 !== 11) return 'строка';
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return 'строки';
+  return 'строк';
+}
+
+function getJsonListOptions() {
+  const quote = document.querySelector('input[name="jsonListQuote"]:checked')?.value || 'double';
+  return {
+    escape: jsonListEscape?.checked !== false,
+    trailingComma: jsonListTrailingComma?.checked === true,
+    wrapArray: jsonListWrapArray?.checked === true,
+    quote,
+  };
+}
+
+function updateJsonListCount() {
+  if (!jsonListInput || !jsonListCount) return;
+  const count = listLineCount(jsonListInput.value);
+  jsonListCount.textContent = `${count} ${jsonListWord(count)}`;
+}
+
+function updateJsonListHint() {
+  if (!jsonListHint) return;
+  const options = getJsonListOptions();
+  if (options.wrapArray && options.trailingComma) {
+    jsonListHint.textContent = 'В массиве запятая после последнего элемента делает JSON невалидным.';
+  } else if (options.wrapArray && options.quote === 'none') {
+    jsonListHint.textContent = 'Без кавычек массив не будет валидным JSON.';
+  } else if (!options.escape) {
+    jsonListHint.textContent = 'Экранирование выключено: кавычки и обратные слэши внутри значений могут сломать результат.';
+  } else {
+    jsonListHint.textContent = 'По одному значению на строку. Пустые строки пропускаются, лишние пробелы по краям обрезаются.';
+  }
+}
+
+function setJsonMode(mode) {
+  jsonGeneratorMode = mode === 'list' ? 'list' : 'fields';
+  const isFields = jsonGeneratorMode === 'fields';
+  jsonModeFieldsBtn?.classList.toggle('active', isFields);
+  jsonModeListBtn?.classList.toggle('active', !isFields);
+  jsonModeFieldsBtn?.setAttribute('aria-selected', String(isFields));
+  jsonModeListBtn?.setAttribute('aria-selected', String(!isFields));
+  if (jsonFieldsPanel) jsonFieldsPanel.hidden = !isFields;
+  if (jsonListPanel) jsonListPanel.hidden = isFields;
+  if (generateJsonBtn) generateJsonBtn.textContent = isFields ? '🎲 Сгенерировать' : '📋 Сформировать список';
+  if (jsonPreview) jsonPreview.style.display = 'none';
+  if (copyJsonBtn) copyJsonBtn.style.display = 'none';
+  if (saveJsonBtn) saveJsonBtn.style.display = 'none';
+  if (sendJsonToRunnerBtn) sendJsonToRunnerBtn.style.display = 'none';
+  if (!isFields) {
+    updateJsonListCount();
+    updateJsonListHint();
+    setTimeout(() => jsonListInput?.focus(), 50);
+  }
+}
+
+jsonModeFieldsBtn?.addEventListener('click', () => setJsonMode('fields'));
+jsonModeListBtn?.addEventListener('click', () => setJsonMode('list'));
+jsonListInput?.addEventListener('input', updateJsonListCount);
+jsonListClearBtn?.addEventListener('click', () => {
+  if (!jsonListInput) return;
+  jsonListInput.value = '';
+  updateJsonListCount();
+  jsonPreview.style.display = 'none';
+  if (copyJsonBtn) copyJsonBtn.style.display = 'none';
+  if (saveJsonBtn) saveJsonBtn.style.display = 'none';
+  if (sendJsonToRunnerBtn) sendJsonToRunnerBtn.style.display = 'none';
+  window.generatedJson = null;
+  jsonListInput.focus();
+});
+[jsonListEscape, jsonListTrailingComma, jsonListWrapArray].forEach((checkbox) => {
+  checkbox?.addEventListener('change', updateJsonListHint);
+});
+document.querySelectorAll('input[name="jsonListQuote"]').forEach((radio) => {
+  radio.addEventListener('change', updateJsonListHint);
+});
+setJsonMode('fields');
+
 if (closeModalBtn) {
   closeModalBtn.addEventListener('click', () => {
     jsonModal.classList.remove('active');
@@ -6414,6 +6509,26 @@ if (addFieldBtn) {
 
 if (generateJsonBtn) {
   generateJsonBtn.addEventListener('click', () => {
+    if (jsonGeneratorMode === 'list') {
+      const result = buildValueList(jsonListInput?.value || '', getJsonListOptions());
+      if (result.count === 0) {
+        toast('Добавьте хотя бы одно значение', 'error');
+        return;
+      }
+      jsonPreview.style.display = 'block';
+      if (jsonPreviewLabel) jsonPreviewLabel.textContent = `Результат · ${result.count} ${jsonListWord(result.count)}:`;
+      jsonPreviewContent.textContent = result.text;
+      updateJsonListHint();
+      requestAnimationFrame(() => jsonPreview.scrollIntoView({ block: 'nearest' }));
+      copyJsonBtn.style.display = 'inline-block';
+      if (sendJsonToRunnerBtn) sendJsonToRunnerBtn.style.display = 'none';
+      saveJsonBtn.style.display = 'inline-block';
+      window.generatedJson = result.text;
+      window.generatedJsonMode = 'list';
+      toast(`Сформировано ${result.count} ${jsonListWord(result.count)}`, 'success');
+      return;
+    }
+
     const fields = [];
     const fieldRows = fieldsContainer.querySelectorAll('.field-row');
 
@@ -6483,13 +6598,16 @@ if (generateJsonBtn) {
 
     const jsonString = JSON.stringify(result, null, 2);
     jsonPreview.style.display = 'block';
+    if (jsonPreviewLabel) jsonPreviewLabel.textContent = 'Результат:';
     jsonPreviewContent.textContent = jsonString;
+    requestAnimationFrame(() => jsonPreview.scrollIntoView({ block: 'nearest' }));
 
     copyJsonBtn.style.display = 'inline-block';
     if (sendJsonToRunnerBtn) sendJsonToRunnerBtn.style.display = 'inline-block';
     saveJsonBtn.style.display = 'inline-block';
 
     window.generatedJson = jsonString;
+    window.generatedJsonMode = 'json';
 
     toast(`Сгенерировано ${result.length} объектов`, 'success');
   });
@@ -6498,7 +6616,8 @@ if (generateJsonBtn) {
 if (copyJsonBtn) {
   copyJsonBtn.addEventListener('click', () => {
     if (window.generatedJson) {
-      copyToClipboard(window.generatedJson, 'JSON скопирован в буфер обмена');
+      const message = window.generatedJsonMode === 'list' ? 'Список скопирован в буфер обмена' : 'JSON скопирован в буфер обмена';
+      copyToClipboard(window.generatedJson, message);
     }
   });
 }
@@ -6518,20 +6637,22 @@ if (sendJsonToRunnerBtn) {
 if (saveJsonBtn) {
   saveJsonBtn.addEventListener('click', async () => {
     if (!window.generatedJson) return;
+    const isList = window.generatedJsonMode === 'list';
+    const fileName = isList ? 'generated-list.txt' : 'generated-data.json';
     // Скачивание через Blob в Electron с file:// часто молча не срабатывает,
     // поэтому используем нативный диалог сохранения.
     try {
       if (window.api?.saveFile) {
-        const res = await window.api.saveFile(window.generatedJson, 'generated-data.json');
+        const res = await window.api.saveFile(window.generatedJson, fileName);
         if (res?.success) toast('Файл сохранен', 'success');
         else if (!res?.cancelled) toast('Не удалось сохранить файл', 'error');
         return;
       }
-      const blob = new Blob([window.generatedJson], { type: 'application/json' });
+      const blob = new Blob([window.generatedJson], { type: isList ? 'text/plain' : 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = 'generated-data.json';
+      a.download = fileName;
       a.click();
       URL.revokeObjectURL(url);
       toast('Файл сохранен', 'success');
