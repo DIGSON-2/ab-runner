@@ -33,7 +33,7 @@ import { initI18n, setLocale, getLocale, t } from './i18n.js';
 import { parseDataText } from './dataImport.js';
 import { filterCommandItems, clampContextMenuPosition, movePaletteSelection } from './palette.js';
 import { summarizeResults, summarizeTests, buildRunnerReport, reportToCsv, selectFailedItems, reportFileName } from './runnerReport.js';
-import { formatJSON, parseJsonValue, repairJsonText, stripJsonCommentsForFormat } from './jsonFormat.js';
+import { formatJSON, parseJsonValue, repairJsonText, stripJsonCommentsForFormat, maskJsonPlaceholders, hasJsonPlaceholders } from './jsonFormat.js';
 import { buildValueList, listLineCount } from './jsonList.js';
 import { parseCurl } from './curlParser.js';
 import { countPostmanRequests } from './postman.js';
@@ -5734,16 +5734,18 @@ function updateRawJsonFromInputs() {
 function prepareRawJsonBody(step) {
   if (!step || step.bodyType !== 'raw' || step.rawType !== 'json' || !step.body || !step.body.trim()) return true;
   try {
-    if (/\{\{\s*[A-Za-z0-9_$-]+(?:\.[A-Za-z0-9_$-]+)*\s*\}\}/.test(step.body)) {
-      repairJsonText(step.body.replace(/\{\{\s*[A-Za-z0-9_$-]+(?:\.[A-Za-z0-9_$-]+)*\s*\}\}/g, 'null'));
-      return true;
-    }
-    const repaired = repairJsonText(step.body);
-    if (repaired !== step.body) {
+    const hasPlaceholders = hasJsonPlaceholders(step.body);
+    // Placeholders are replaced in the main process when the runner item is
+    // known. For the pre-flight check we only need syntactically valid JSON,
+    // so substitute every placeholder with null first.
+    const template = hasPlaceholders ? maskJsonPlaceholders(step.body) : step.body;
+    const repaired = repairJsonText(template);
+    if (!hasPlaceholders && repaired !== step.body) {
       step.body = repaired;
       debouncedSave();
       toast('Body исправлен автоматически', 'info', 1800);
     }
+    JSON.parse(repaired);
     return true;
   } catch (e) {
     toast('Ошибка JSON body: ' + e.message, 'error', 6000);

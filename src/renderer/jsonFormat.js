@@ -1,5 +1,25 @@
 // JSON pretty-printer (comment-aware) and scalar value parser. Pure functions.
 
+const PLACEHOLDER_PATH = '[A-Za-z0-9_$-]+(?:\\.[A-Za-z0-9_$-]+)*';
+const JSON_PLACEHOLDER_PATTERN = new RegExp(
+  `\\{\\{\\s*${PLACEHOLDER_PATH}\\s*\\}\\}|(?<!\\{)\\{${PLACEHOLDER_PATH}\\}(?!\\})`,
+  'g',
+);
+
+/**
+ * Replaces Runner placeholders with a JSON scalar for template validation only.
+ * `{sgtin}` and `{{token}}` become `null`; the real values are substituted later
+ * in the main process once the runner item/environment is known.
+ */
+export function maskJsonPlaceholders(text, replacement = 'null') {
+  return String(text == null ? '' : text).replace(JSON_PLACEHOLDER_PATTERN, replacement);
+}
+
+export function hasJsonPlaceholders(text) {
+  JSON_PLACEHOLDER_PATTERN.lastIndex = 0;
+  return JSON_PLACEHOLDER_PATTERN.test(String(text == null ? '' : text));
+}
+
 export function stripJsonCommentsForFormat(str) {
   if (typeof str !== 'string') return str;
   let result = '';

@@ -1,5 +1,5 @@
 import { trigramSimilarity, getSearchText, collectionRelevance } from '../src/renderer/search.js';
-import { formatJSON, parseJsonValue, repairJsonText } from '../src/renderer/jsonFormat.js';
+import { formatJSON, parseJsonValue, repairJsonText, maskJsonPlaceholders, hasJsonPlaceholders } from '../src/renderer/jsonFormat.js';
 import { parseCurl } from '../src/renderer/curlParser.js';
 import { countPostmanRequests } from '../src/renderer/postman.js';
 
@@ -45,6 +45,23 @@ describe('jsonFormat module', () => {
     expect(JSON.parse(repairJsonText('{"a":[1,2]\n/type: support'))).toEqual({ a: [1, 2] });
   });
 
+  test('masks single and double brace placeholders before JSON validation', () => {
+    const body = '{\n  "container": "{sscc}",\n  "merchant_short_name": "MKI",\n  "codes": {sgtin}\n}';
+    expect(hasJsonPlaceholders(body)).toBe(true);
+    const masked = maskJsonPlaceholders(body);
+    expect(masked).toContain('"codes": null');
+    expect(JSON.parse(repairJsonText(masked))).toEqual({
+      container: 'null',
+      merchant_short_name: 'MKI',
+      codes: null,
+    });
+    expect(maskJsonPlaceholders('{"token":"{{token}}"}')).toBe('{"token":"null"}');
+  });
+
+  test('does not mistake ordinary JSON braces for placeholders', () => {
+    expect(hasJsonPlaceholders('{"a":1,"b":{"c":2}}')).toBe(false);
+    expect(maskJsonPlaceholders('{"a":1}')).toBe('{"a":1}');
+  });
   test('parseJsonValue coerces scalars', () => {
     expect(parseJsonValue('42')).toBe(42);
     expect(parseJsonValue('3.5')).toBe(3.5);
