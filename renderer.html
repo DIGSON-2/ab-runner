@@ -355,6 +355,21 @@
         </div>
     </div>
 
+    <div id="requestMemoryModal" class="modal">
+        <div class="modal-content memory-modal">
+            <div class="modal-sticky-header">
+                <h3 id="requestMemoryTitle" class="modal-header">🕘 Память запроса</h3>
+                <button id="closeRequestMemoryBtn" class="modal-close-icon" title="Закрыть">✕</button>
+            </div>
+            <p class="modal-description">Данные, которые вы отправляли в этом запросе ранее. Их можно посмотреть, скопировать или подставить снова.</p>
+            <div id="requestMemoryList" class="memory-list"></div>
+            <div class="modal-actions">
+                <button id="clearRequestMemoryBtn" class="secondary">Очистить память</button>
+                <button id="closeRequestMemoryFooterBtn" class="secondary">Закрыть</button>
+            </div>
+        </div>
+    </div>
+
     <div id="detailModal" class="modal">
         <div class="detail-modal-content">
             <div class="detail-header">

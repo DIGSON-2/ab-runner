@@ -35,6 +35,13 @@ import { filterCommandItems, clampContextMenuPosition, movePaletteSelection } fr
 import { summarizeResults, summarizeTests, buildRunnerReport, reportToCsv, selectFailedItems, reportFileName } from './runnerReport.js';
 import { formatJSON, parseJsonValue, repairJsonText, stripJsonCommentsForFormat, maskJsonPlaceholders, hasJsonPlaceholders } from './jsonFormat.js';
 import { buildValueList, listLineCount } from './jsonList.js';
+import {
+  rememberRequestData,
+  getRequestMemory,
+  clearRequestMemory,
+  formatMemoryData,
+  formatMemoryPreview,
+} from './requestMemory.js';
 import { parseCurl } from './curlParser.js';
 import { countPostmanRequests } from './postman.js';
 import * as dom from './dom.js';
@@ -3259,12 +3266,19 @@ function updateOpenTabName(collection) {
   renderTabs();
 }
 
+function trackCollectionUsage(collection) {
+  if (!collection) return;
+  collection.usageCount = (Number(collection.usageCount) || 0) + 1;
+  collection.lastUsedAt = Date.now();
+}
+
 function selectCollection(id) {
   const prev = activeCollectionId;
   const removedPrevious = prev && prev !== id ? cleanupEmptyCollection(prev) : false;
   activeCollectionId = id;
   activeCollection = data.collections.find((c) => c.id === id);
   if (!activeCollection) return;
+  if (prev !== id) trackCollectionUsage(activeCollection);
 
   // Add to tabs if not already there
   if (!openTabs.find((t) => t.id === id)) {
@@ -3707,6 +3721,12 @@ function createStepCard(step, idx) {
   sendB.textContent = '▶ Send';
   sendB.onclick = () => openSendModal(step);
 
+  const memoryB = document.createElement('button');
+  memoryB.className = 'step-icon-btn memory-btn';
+  const memoryCount = getRequestMemory(step).length;
+  memoryB.textContent = memoryCount > 0 ? `🕘 ${memoryCount}` : '🕘';
+  memoryB.title = 'Прошлые данные (память запроса)';
+  memoryB.onclick = () => openRequestMemory(step);
   const dupB = document.createElement('button');
   dupB.className = 'step-icon-btn';
   dupB.textContent = '⧉';
@@ -3740,7 +3760,7 @@ function createStepCard(step, idx) {
   delB.textContent = 'Удалить';
   delB.onclick = () => deleteStep(step, idx);
 
-  acts.append(sendB, dupB, curlB, copyCurlB, delB);
+  acts.append(sendB, memoryB, dupB, curlB, copyCurlB, delB);
   hdr.append(enabledCb, nm, acts);
   card.appendChild(hdr);
   card.classList.toggle('step-disabled', step.enabled === false);
@@ -5209,6 +5229,7 @@ let runnerAutoHideTimer = null;
 // Прогресс-события идут отдельным каналом IPC и могут прийти уже после ответа
 // run-collection — тогда они затирали итоговую сводку.
 let runnerRunActive = false;
+let runnerScriptErrorShown = false;
 let lastRunItems = [];
 let lastRunMeta = null;
 
@@ -5335,6 +5356,15 @@ runCollectionBtn.addEventListener('click', async () => {
     toast('Ошибка файла: ' + e.message, 'error');
     return;
   }
+  try {
+    stepsToRun.forEach((step) => {
+      items.forEach((item) => rememberRequestData(step, JSON.stringify(item), 'Runner'));
+      updateStepMemoryButton(step);
+    });
+    debouncedSave();
+  } catch {
+    /* memory is best-effort */
+  }
   // Проверяем задержку до запуска: иначе опечатка вида 1e21 незаметно
   // превращалась в «зависший» запуск (раньше parseInt вообще давал 1 мс).
   const rawDelay = Number(delayInput.value);
@@ -5365,6 +5395,9 @@ runCollectionBtn.addEventListener('click', async () => {
     '<div style="color: var(--accent); font-style: italic; padding: 8px 0;">⏳ Запуск и выполнение запросов...</div>';
   let runSucceeded = false;
   runnerRunActive = true;
+  runnerScriptErrorShown = false;
+  trackCollectionUsage(activeCollection);
+  debouncedSave();
   setStatusBarRunner(t('status.runnerRunning'));
   setStatusBarLast('—');
   try {
@@ -5499,7 +5532,12 @@ window.api.onProgress((progressData) => {
     avgRequestTime,
     requestBody,
     requestHeaders,
+    scriptError,
   } = progressData;
+  if (scriptError && !runnerScriptErrorShown) {
+    runnerScriptErrorShown = true;
+    toast('Post-response script: ' + scriptError, 'error', 6000);
+  }
   const row = document.createElement('tr');
   row.className = success ? 'success' : 'error';
   row.dataset.responseData = response ? JSON.stringify(response) : '';
@@ -5753,6 +5791,121 @@ function prepareRawJsonBody(step) {
   }
 }
 
+let requestMemoryStep = null;
+
+function updateStepMemoryButton(step) {
+  if (!activeCollection || !step) return;
+  const index = activeCollection.steps.indexOf(step);
+  if (index === -1) return;
+  const button = document.querySelector(`.step-card[data-index="${index}"] .memory-btn`);
+  if (!button) return;
+  const count = getRequestMemory(step).length;
+  button.textContent = count > 0 ? `🕘 ${count}` : '🕘';
+}
+
+function closeRequestMemory() {
+  document.getElementById('requestMemoryModal')?.classList.remove('active');
+}
+
+function renderRequestMemory() {
+  const list = document.getElementById('requestMemoryList');
+  if (!list) return;
+  list.innerHTML = '';
+  const entries = getRequestMemory(requestMemoryStep);
+  if (entries.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'memory-empty';
+    empty.textContent = 'Пока нет отправленных данных. Отправьте запрос через Send или Runner — данные появятся здесь.';
+    list.appendChild(empty);
+    return;
+  }
+  entries.forEach((entry) => {
+    const card = document.createElement('div');
+    card.className = 'memory-entry';
+
+    const meta = document.createElement('div');
+    meta.className = 'memory-meta';
+    const source = document.createElement('span');
+    source.className = 'memory-source';
+    source.textContent = entry.source === 'Runner' ? 'Runner' : 'Send';
+    const time = document.createElement('span');
+    time.textContent = entry.timestamp ? new Date(entry.timestamp).toLocaleString() : '';
+    meta.append(source, time);
+
+    const preview = document.createElement('pre');
+    preview.className = 'memory-preview';
+    preview.textContent = formatMemoryPreview(entry.data);
+
+    const actions = document.createElement('div');
+    actions.className = 'memory-actions';
+
+    const useSend = document.createElement('button');
+    useSend.type = 'button';
+    useSend.className = 'secondary';
+    useSend.textContent = 'Подставить в Send';
+    useSend.onclick = () => {
+      if (!requestMemoryStep) return;
+      closeRequestMemory();
+      openSendModal(requestMemoryStep);
+      if (testDataInput) testDataInput.value = formatMemoryData(entry.data);
+    };
+
+    const useRunner = document.createElement('button');
+    useRunner.type = 'button';
+    useRunner.className = 'secondary';
+    useRunner.textContent = 'В Runner';
+    useRunner.onclick = () => {
+      try {
+        const parsed = JSON.parse(entry.data);
+        const items = Array.isArray(parsed) ? parsed : [parsed];
+        if (runnerJsonInput) {
+          runnerJsonInput.value = JSON.stringify(items, null, 2);
+          updateRunnerJsonStatus();
+        }
+        closeRequestMemory();
+        toast('Данные перенесены в Runner', 'success');
+      } catch {
+        toast('В памяти невалидный JSON', 'error');
+      }
+    };
+
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.className = 'secondary';
+    copy.textContent = 'Копировать';
+    copy.onclick = () => copyToClipboard(formatMemoryData(entry.data), 'Данные скопированы');
+
+    actions.append(useSend, useRunner, copy);
+    card.append(meta, preview, actions);
+    list.appendChild(card);
+  });
+}
+
+function openRequestMemory(step) {
+  if (!step) return;
+  requestMemoryStep = step;
+  const title = document.getElementById('requestMemoryTitle');
+  if (title) title.textContent = `🕘 Память: ${step.name || 'запрос'}`;
+  renderRequestMemory();
+  document.getElementById('requestMemoryModal')?.classList.add('active');
+}
+
+document.getElementById('closeRequestMemoryBtn')?.addEventListener('click', () => closeRequestMemory());
+document.getElementById('closeRequestMemoryFooterBtn')?.addEventListener('click', () => closeRequestMemory());
+document.getElementById('clearRequestMemoryBtn')?.addEventListener('click', () => {
+  if (!requestMemoryStep) return;
+  clearRequestMemory(requestMemoryStep);
+  updateStepMemoryButton(requestMemoryStep);
+  debouncedSave();
+  renderRequestMemory();
+  toast('Память запроса очищена', 'info', 2000);
+});
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && document.getElementById('requestMemoryModal')?.classList.contains('active')) {
+    closeRequestMemory();
+  }
+});
+
 sendSingleBtn.addEventListener('click', async () => {
   if (!currentStepForSend) return;
   if (!prepareRawJsonBody(currentStepForSend)) return;
@@ -5762,6 +5915,11 @@ sendSingleBtn.addEventListener('click', async () => {
   } catch {
     toast('Некорректный JSON', 'error');
     return;
+  }
+  if (currentStepForSend) {
+    rememberRequestData(currentStepForSend, td || '{}', 'Send');
+    updateStepMemoryButton(currentStepForSend);
+    debouncedSave();
   }
   sendSingleBtn.disabled = true;
   sendSingleBtn.textContent = 'Отправка...';
@@ -5790,6 +5948,7 @@ sendSingleBtn.addEventListener('click', async () => {
     });
     detailModalTitle.textContent = `Результат: ${currentStepForSend.name || 'Одиночный запрос'}`;
     detailModal.classList.add('active');
+    if (res.scriptError) toast('Post-response script: ' + res.scriptError, 'error', 6000);
     toast(res.success ? 'Успешно' : `Ошибка: ${res.statusText}`, res.success ? 'success' : 'error');
   } catch (e) {
     sendSingleBtn.disabled = false;

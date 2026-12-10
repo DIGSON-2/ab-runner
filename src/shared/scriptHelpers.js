@@ -110,7 +110,9 @@ function createHeadersApi(headers = {}) {
     },
 
     set(name, value) {
-      headers[String(name)] = value == null ? '' : String(value);
+      const key = String(name);
+      const existing = Object.keys(headers).find((h) => h.toLowerCase() === key.toLowerCase());
+      headers[existing || key] = value == null ? '' : String(value);
     },
 
     remove(name) {

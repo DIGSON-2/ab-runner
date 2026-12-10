@@ -24,7 +24,7 @@ export function getSearchText(col) {
   return p.join(' ').toLowerCase();
 }
 
-export function collectionRelevance(col, q) {
+export function collectionRelevance(col, q, now = Date.now()) {
   if (!q) return 1;
   const searchText = getSearchText(col);
   const colName = (col.name || '').toLowerCase();
@@ -52,5 +52,15 @@ export function collectionRelevance(col, q) {
   if (searchText.includes(queryLower)) score += 10;
   const trigramScore = trigramSimilarity(queryLower, searchText);
   score += trigramScore * 50;
+
+  // Hidden usage/recency boost: frequently opened requests rank higher among
+  // search matches, while exact-name matches still win.
+  const usage = Math.max(0, Number(col.usageCount) || 0);
+  if (usage > 0) score += Math.min(usage, 30) * 5;
+  const lastUsedAt = Number(col.lastUsedAt) || 0;
+  if (lastUsedAt > 0) {
+    const days = Math.max(0, (now - lastUsedAt) / 86400000);
+    score += Math.max(0, 30 - days);
+  }
   return score;
 }

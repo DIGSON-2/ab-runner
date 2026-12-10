@@ -16,6 +16,13 @@ describe('search module', () => {
     expect(partial).toBeGreaterThan(none);
   });
 
+  test('collectionRelevance boosts frequently used collections among similar matches', () => {
+    const now = Date.UTC(2026, 0, 1);
+    const rare = { name: 'API Beta', usageCount: 0, lastUsedAt: 0 };
+    const frequent = { name: 'API Alpha', usageCount: 20, lastUsedAt: now - 86400000 };
+    expect(collectionRelevance(frequent, 'API', now)).toBeGreaterThan(collectionRelevance(rare, 'API', now));
+    expect(collectionRelevance(frequent, 'API', now)).toBeGreaterThan(0);
+  });
   test('getSearchText includes step metadata', () => {
     const text = getSearchText({ name: 'C', steps: [{ name: 'get', method: 'GET', url: '/u' }] });
     expect(text).toContain('get');

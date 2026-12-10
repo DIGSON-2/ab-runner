@@ -44,6 +44,16 @@ describe('executeScript pm API', () => {
     expect(result.env.token).toBe('from-login');
   });
 
+  test('headers.set replaces an existing header regardless of case', async () => {
+    const request = { headers: { authorization: 'Bearer old' } };
+    const result = await executeScript(
+      `pm.request.headers.set('Authorization', 'Bearer new-token');`,
+      { env: {}, request },
+    );
+    expect(result.success).toBe(true);
+    expect(request.headers).toEqual({ authorization: 'Bearer new-token' });
+    expect(Object.keys(request.headers)).toHaveLength(1);
+  });
   test('retryRequest is available in post-response scripts', async () => {
     const request = { method: 'GET', url: 'https://example.com/protected', headers: {}, body: null };
     const result = await executeScript(

@@ -1604,6 +1604,7 @@ ipcMain.handle('run-collection', async (event, payload) => {
         let requestHeaders = {};
         let requestMethod = step.method;
         let stepEnv = env;
+        let scriptError = null;
 
         try {
           const prerequestCode = getScriptCode(step, 'prerequest');
@@ -1724,6 +1725,7 @@ ipcMain.handle('run-collection', async (event, payload) => {
 
               if (!scriptResult.success) {
                 console.error('Post-response script error:', scriptResult.error);
+                scriptError = scriptResult.error || 'Post-response script error';
               } else if (scriptResult.result && typeof scriptResult.result.status !== 'undefined') {
                 response = {
                   status: scriptResult.result.status,
@@ -1737,6 +1739,7 @@ ipcMain.handle('run-collection', async (event, payload) => {
               }
             } catch (scriptErr) {
               console.error('Post-response script execution error:', scriptErr);
+              scriptError = scriptErr.message || String(scriptErr);
             }
           }
 
@@ -1744,7 +1747,7 @@ ipcMain.handle('run-collection', async (event, payload) => {
           addToHistory({ timestamp: new Date().toISOString(), collection: collectionName, type: 'collection', item: JSON.stringify(item), stepName, url: currentUrl, method: requestState.method, status: response.status, success: requestSuccess, error: requestSuccess ? null : response.statusText, responseData: response.data, responseHeaders: response.headers, requestBody, requestHeaders: requestState.headers, durationMs: requestDuration, networkDurationMs: networkDuration, sizeBytes: getResponseMeta({ data: response.data }).sizeBytes, finalUrl: networkMeta.finalUrl, redirectCount: networkMeta.redirectCount, responseTests: scriptTests });
 
           const avgTime = getAvgTime(requestTimes);
-          sendToRenderer('progress', { itemIndex: i, stepIndex: j, item: JSON.stringify(item), stepName, success: requestSuccess, status: response.status, error: requestSuccess ? null : response.statusText, requestBody, requestHeaders, environment: stepEnv, requestNumber, totalRequests, requestDuration, elapsedMs: Date.now() - startTime, etaMs: (totalRequests - counter) * avgTime, avgRequestTime: avgTime, response: { status: response.status, statusText: response.statusText, headers: response.headers, data: response.data, url: currentUrl, finalUrl: networkMeta.finalUrl, redirectCount: networkMeta.redirectCount, sizeBytes: getResponseMeta({ data: response.data }).sizeBytes, durationMs: networkDuration, tests: scriptTests } });
+          sendToRenderer('progress', { itemIndex: i, stepIndex: j, item: JSON.stringify(item), stepName, success: requestSuccess, status: response.status, error: requestSuccess ? null : response.statusText, requestBody, requestHeaders, environment: stepEnv, requestNumber, totalRequests, requestDuration, elapsedMs: Date.now() - startTime, etaMs: (totalRequests - counter) * avgTime, avgRequestTime: avgTime, response: { status: response.status, statusText: response.statusText, headers: response.headers, data: response.data, url: currentUrl, finalUrl: networkMeta.finalUrl, redirectCount: networkMeta.redirectCount, sizeBytes: getResponseMeta({ data: response.data }).sizeBytes, durationMs: networkDuration, tests: scriptTests }, scriptError });
           if (!requestSuccess && stopOnError) {
             abortReason = 'Stop on error';
             break;
@@ -1760,7 +1763,7 @@ ipcMain.handle('run-collection', async (event, payload) => {
           addToHistory({ timestamp: new Date().toISOString(), collection: collectionName, type: 'collection', item: JSON.stringify(item), stepName, url: currentUrl, method: requestMethod, status, success: false, error: e.message, responseData: e.response?.data, responseHeaders: e.response?.headers, requestBody, requestHeaders, durationMs: requestDuration, networkDurationMs: networkStartedAt ? Date.now() - networkStartedAt : 0, sizeBytes: errorMeta.sizeBytes, finalUrl: errorMeta.finalUrl, redirectCount: errorMeta.redirectCount });
 
           const avgTime = getAvgTime(requestTimes);
-          sendToRenderer('progress', { itemIndex: i, stepIndex: j, item: JSON.stringify(item), stepName, success: false, status, error: e.message, requestBody, requestHeaders, environment: stepEnv || env, requestNumber, totalRequests, requestDuration, elapsedMs: Date.now() - startTime, etaMs: (totalRequests - counter) * avgTime, avgRequestTime: avgTime, response: e.response ? { status: e.response.status, statusText: e.response.statusText, headers: e.response.headers, data: e.response.data, url: currentUrl, finalUrl: errorMeta.finalUrl, redirectCount: errorMeta.redirectCount, sizeBytes: errorMeta.sizeBytes, durationMs: networkStartedAt ? Date.now() - networkStartedAt : 0 } : null });
+          sendToRenderer('progress', { itemIndex: i, stepIndex: j, item: JSON.stringify(item), stepName, success: false, status, error: e.message, requestBody, requestHeaders, environment: stepEnv || env, requestNumber, totalRequests, requestDuration, elapsedMs: Date.now() - startTime, etaMs: (totalRequests - counter) * avgTime, avgRequestTime: avgTime, response: e.response ? { status: e.response.status, statusText: e.response.statusText, headers: e.response.headers, data: e.response.data, url: currentUrl, finalUrl: errorMeta.finalUrl, redirectCount: errorMeta.redirectCount, sizeBytes: errorMeta.sizeBytes, durationMs: networkStartedAt ? Date.now() - networkStartedAt : 0 } : null, scriptError });
           if (stopOnError) {
             abortReason = 'Stop on error';
             break;
@@ -1839,6 +1842,7 @@ ipcMain.handle('send-single-request', async (event, { step, testData, collection
   const env = environment || {};
   let networkStartedAt = 0;
   let scriptTests = [];
+  let scriptError = null;
   try {
     const item = testData ? JSON.parse(testData) : {};
     const prerequestCode = getScriptCode(step, 'prerequest');
@@ -1923,8 +1927,10 @@ ipcMain.handle('send-single-request', async (event, { step, testData, collection
           clampScriptTimeout(step.scripts?.postresponse?.timeout)
         );
         if (Array.isArray(scriptResult.tests)) scriptTests.push(...scriptResult.tests);
-        if (!scriptResult.success) console.error('Post-response script error:', scriptResult.error);
-        else if (scriptResult.result && typeof scriptResult.result.status !== 'undefined') {
+        if (!scriptResult.success) {
+          console.error('Post-response script error:', scriptResult.error);
+          scriptError = scriptResult.error || 'Post-response script error';
+        } else if (scriptResult.result && typeof scriptResult.result.status !== 'undefined') {
           response = {
             status: scriptResult.result.status,
             statusText: scriptResult.result.statusText || '',
@@ -1937,6 +1943,7 @@ ipcMain.handle('send-single-request', async (event, { step, testData, collection
         }
       } catch (scriptErr) {
         console.error('Post-response script execution error:', scriptErr);
+        scriptError = scriptErr.message || String(scriptErr);
       }
     }
 
@@ -1945,10 +1952,10 @@ ipcMain.handle('send-single-request', async (event, { step, testData, collection
 
     updateRecentCollection(collectionId, 'executed');
 
-    return { success: requestSuccess, status: response.status, statusText: response.statusText, headers: response.headers, data: response.data, url: currentUrl, finalUrl: networkMeta.finalUrl, redirectCount: networkMeta.redirectCount, sizeBytes: getResponseMeta({ data: response.data }).sizeBytes, durationMs: networkDuration, requestBody, requestHeaders: requestState.headers, tests: scriptTests, environment: env };
+    return { success: requestSuccess, status: response.status, statusText: response.statusText, headers: response.headers, data: response.data, url: currentUrl, finalUrl: networkMeta.finalUrl, redirectCount: networkMeta.redirectCount, sizeBytes: getResponseMeta({ data: response.data }).sizeBytes, durationMs: networkDuration, requestBody, requestHeaders: requestState.headers, tests: scriptTests, scriptError, environment: env };
   } catch (e) {
     const errorMeta = e.response ? getResponseMeta(e.response) : { finalUrl: '', redirectCount: 0, sizeBytes: 0 };
-    const err = e.response ? { success: false, status: e.response.status, statusText: e.response.statusText, headers: e.response.headers, data: e.response.data, url: e.config?.url || '', finalUrl: errorMeta.finalUrl, redirectCount: errorMeta.redirectCount, sizeBytes: errorMeta.sizeBytes, durationMs: Date.now() - networkStartedAt, requestBody: e.config?.data || null, requestHeaders: e.config?.headers || {}, environment: env } : { success: false, status: 0, statusText: e.message, headers: {}, data: null, url: '', durationMs: Date.now() - networkStartedAt, requestBody: null, requestHeaders: {}, tests: scriptTests, environment: env };
+    const err = e.response ? { success: false, status: e.response.status, statusText: e.response.statusText, headers: e.response.headers, data: e.response.data, url: e.config?.url || '', finalUrl: errorMeta.finalUrl, redirectCount: errorMeta.redirectCount, sizeBytes: errorMeta.sizeBytes, durationMs: Date.now() - networkStartedAt, requestBody: e.config?.data || null, requestHeaders: e.config?.headers || {}, scriptError, environment: env } : { success: false, status: 0, statusText: e.message, headers: {}, data: null, url: '', durationMs: Date.now() - networkStartedAt, requestBody: null, requestHeaders: {}, tests: scriptTests, scriptError, environment: env };
 
     addToHistory({ timestamp: new Date().toISOString(), collection: collectionName || '', type: 'single', item: testData || '{}', stepName: step.name || 'Single request', url: err.url, method: step.method, status: err.status, success: false, error: e.message, responseData: err.data, responseHeaders: err.headers, requestBody: err.requestBody, requestHeaders: err.requestHeaders });
 
