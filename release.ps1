@@ -1,7 +1,8 @@
 param(
     [ValidateSet("patch", "minor", "major")]
     [string]$BumpType = "patch",
-    [switch]$CleanCache
+    [switch]$CleanCache,
+    [switch]$SkipPortable
 )
 
 $ErrorActionPreference = "Stop"
@@ -94,7 +95,7 @@ $portableFile = Get-ChildItem -Path ".\dist" -Filter "AB-Runner-Portable-*.exe" 
     Sort-Object LastWriteTime -Descending |
     Select-Object -First 1
 
-$blockmapFile = Get-ChildItem -Path ".\dist" -Filter "*.blockmap" -ErrorAction SilentlyContinue |
+$blockmapFile = Get-ChildItem -Path ".\dist" -Filter "$($setupFile.Name).blockmap" -ErrorAction SilentlyContinue |
     Select-Object -First 1
 
 if (-not $setupFile) {
@@ -140,41 +141,183 @@ if (-not $hasGh) {
 Write-Host ""
 Write-Host "[3/3] Creating GitHub release..." -ForegroundColor Yellow
 
-# 1. Создаем релиз
-Write-Host "[RELEASE] Creating release v$version..." -ForegroundColor Cyan
-gh release create "v$version" --title "AB Runner v$version" --generate-notes --latest
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "[ERROR] Failed to create release" -ForegroundColor Red
-    exit 1
+$ghExe = (Get-Command gh).Source
+
+function Get-RemoteRelease {
+    param([string]$Tag)
+    try {
+        $raw = & $ghExe api "repos/{owner}/{repo}/releases?per_page=100" 2>$null
+        if ($LASTEXITCODE -ne 0 -or -not $raw) { return $null }
+        return (($raw | ConvertFrom-Json) | Where-Object { $_.tag_name -eq $Tag } | Select-Object -First 1)
+    } catch {
+        return $null
+    }
 }
 
-# 2. Загружаем файлы
-Write-Host "[UPLOAD] Uploading installer ($sizeMB MB)..." -ForegroundColor Cyan
-gh release upload "v$version" "$($setupFile.FullName)" --clobber
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "[WARN] installer upload failed, try manually:" -ForegroundColor Yellow
+function Get-RemoteReleaseAssets {
+    param([string]$Tag)
+    $release = Get-RemoteRelease -Tag $Tag
+    if ($release -and $release.assets) { return @($release.assets) }
+    return @()
 }
 
-if ($portableFile) {
-    Write-Host "[UPLOAD] Uploading portable..." -ForegroundColor Cyan
-    gh release upload "v$version" "$($portableFile.FullName)" --clobber
+function Wait-ReleaseReady {
+    param([string]$Tag, [int]$Attempts = 15)
+    for ($i = 1; $i -le $Attempts; $i++) {
+        if (Get-RemoteRelease -Tag $Tag) { return $true }
+        Start-Sleep -Seconds 2
+    }
+    return $false
 }
 
+function Start-GhAssetUpload {
+    param([string]$Tag, $Asset)
+    $safe = ($Asset.Name -replace '[^A-Za-z0-9_.-]', '_')
+    $logBase = Join-Path $env:TEMP ("ab-runner-upload-{0}-{1}" -f $safe, [guid]::NewGuid().ToString('N'))
+    $outPath = "$logBase.out"
+    $errPath = "$logBase.err"
+    $arguments = @('release', 'upload', $Tag, ('"' + $Asset.Path + '"'), '--clobber')
+    $process = Start-Process -FilePath $ghExe -ArgumentList $arguments -RedirectStandardOutput $outPath -RedirectStandardError $errPath -WindowStyle Hidden -PassThru
+    return [pscustomobject]@{ Process = $process; Asset = $Asset; Out = $outPath; Err = $errPath }
+}
+
+function Show-UploadLogs {
+    param($Upload)
+    foreach ($file in @($Upload.Out, $Upload.Err)) {
+        if (Test-Path -LiteralPath $file) {
+            $lines = Get-Content -LiteralPath $file -ErrorAction SilentlyContinue | Select-Object -Last 6
+            if ($lines) {
+                Write-Host ("  " + ($lines -join [Environment]::NewLine)) -ForegroundColor DarkGray
+            }
+        }
+    }
+}
+
+function Test-RemoteAsset {
+    param([string]$Tag, $Asset)
+    $remote = Get-RemoteReleaseAssets -Tag $Tag | Where-Object { $_.name -eq $Asset.Name } | Select-Object -First 1
+    if (-not $remote) { return $false }
+    if ($remote.digest) {
+        $remoteHash = ($remote.digest -replace '^sha256:', '').ToLower()
+        return ($remoteHash -eq $Asset.Sha256)
+    }
+    # fallback для старых ответов API, где digest ещё не отдаётся
+    try {
+        return ([int64]$remote.size -eq (Get-Item -LiteralPath $Asset.Path).Length)
+    } catch {
+        return $false
+    }
+}
+
+$uploadAssets = @()
+$uploadAssets += [pscustomobject]@{
+    Path = $setupFile.FullName
+    Name = $setupFile.Name
+    Sha256 = (Get-FileHash -LiteralPath $setupFile.FullName -Algorithm SHA256).Hash.ToLower()
+}
+if ($portableFile -and -not $SkipPortable) {
+    $uploadAssets += [pscustomobject]@{
+        Path = $portableFile.FullName
+        Name = $portableFile.Name
+        Sha256 = (Get-FileHash -LiteralPath $portableFile.FullName -Algorithm SHA256).Hash.ToLower()
+    }
+}
 if ($blockmapFile) {
-    Write-Host "[UPLOAD] Uploading .blockmap..." -ForegroundColor Cyan
-    gh release upload "v$version" "$($blockmapFile.FullName)" --clobber
+    $uploadAssets += [pscustomobject]@{
+        Path = $blockmapFile.FullName
+        Name = $blockmapFile.Name
+        Sha256 = (Get-FileHash -LiteralPath $blockmapFile.FullName -Algorithm SHA256).Hash.ToLower()
+    }
 }
-
-# 3. Загружаем latest.yml
-$latestYml = Get-ChildItem -Path ".\dist" -Filter "latest.yml" -ErrorAction SilentlyContinue
+$latestYml = Get-ChildItem -Path ".\dist" -Filter "latest.yml" -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($latestYml) {
-    Write-Host "[UPLOAD] Uploading latest.yml (for auto-updates)..." -ForegroundColor Cyan
-    gh release upload "v$version" "$($latestYml.FullName)" --clobber
+    $uploadAssets += [pscustomobject]@{
+        Path = $latestYml.FullName
+        Name = $latestYml.Name
+        Sha256 = (Get-FileHash -LiteralPath $latestYml.FullName -Algorithm SHA256).Hash.ToLower()
+    }
 }
 else {
     Write-Host "[WARN] latest.yml not found! Auto-updates won't work." -ForegroundColor Yellow
 }
 
-Write-Host ""
+gh release create "v$version" --title "AB Runner v$version" --generate-notes --latest=false
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "[ERROR] Failed to create release" -ForegroundColor Red
+    exit 1
+}
+if (-not (Wait-ReleaseReady -Tag "v$version")) {
+    Write-Host "[ERROR] Release is not visible via GitHub API" -ForegroundColor Red
+    exit 1
+}
+
+# Загружаем все assets параллельно. GitHub принимает независимые asset-upload
+# запросы одновременно; последовательные 109-мегабайтные загрузки занимали
+# в несколько раз больше времени. После загрузки скрипт проверяет SHA256 каждого asset.
+Write-Host "[UPLOAD] Starting parallel upload of $($uploadAssets.Count) assets..." -ForegroundColor Cyan
+$uploads = @()
+foreach ($asset in $uploadAssets) {
+    $sizeLabel = [math]::Round((Get-Item -LiteralPath $asset.Path).Length / 1MB, 2)
+    Write-Host "[UPLOAD] $($asset.Name) ($sizeLabel MB)..." -ForegroundColor Cyan
+    $uploads += Start-GhAssetUpload -Tag "v$version" -Asset $asset
+}
+foreach ($upload in $uploads) {
+    $upload.Process.WaitForExit()
+    $exitCode = $null
+    try {
+        $upload.Process.Refresh()
+        $exitCode = $upload.Process.ExitCode
+    } catch {
+        # Process may already be disposed; SHA256 verification below is authoritative.
+    }
+    if ($null -ne $exitCode -and $exitCode -ne 0) {
+        Write-Host "[WARN] initial upload failed: $($upload.Asset.Name)" -ForegroundColor Yellow
+        Show-UploadLogs -Upload $upload
+    }
+}
+
+$maxAttempts = 3
+$verified = $false
+for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+    $failed = @()
+    foreach ($asset in $uploadAssets) {
+        if (-not (Test-RemoteAsset -Tag "v$version" -Asset $asset)) {
+            $failed += $asset
+        }
+    }
+    if ($failed.Count -eq 0) {
+        $verified = $true
+        break
+    }
+    Write-Host "[VERIFY] Attempt $attempt/$maxAttempts failed for: $($failed.Name -join ', ')" -ForegroundColor Yellow
+    if ($attempt -eq $maxAttempts) { break }
+    foreach ($asset in $failed) {
+        Write-Host "[RETRY] $($asset.Name)..." -ForegroundColor Cyan
+        & $ghExe release upload "v$version" $asset.Path --clobber
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "[WARN] retry failed for $($asset.Name)" -ForegroundColor Yellow
+        }
+    }
+    Start-Sleep -Seconds 2
+}
+
+if (-not $verified) {
+    Write-Host "[ERROR] Assets are missing or SHA256 does not match after retries." -ForegroundColor Red
+    Write-Host "        Release is already published; re-upload the asset manually:" -ForegroundColor Yellow
+    Write-Host "        gh release upload v$version <file> --clobber" -ForegroundColor Gray
+    Write-Host "        gh release edit v$version --latest" -ForegroundColor Gray
+    exit 1
+}
+
+Write-Host "[RELEASE] All assets verified; marking v$version as latest..." -ForegroundColor Cyan
+gh release edit "v$version" --latest
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "[ERROR] Failed to mark release as latest." -ForegroundColor Red
+    exit 1
+}
+
+$uploadLogs = @($uploads | ForEach-Object { $_.Out; $_.Err })
+$uploadLogs | ForEach-Object { if ($_ -and (Test-Path -LiteralPath $_)) { Remove-Item -LiteralPath $_ -Force -ErrorAction SilentlyContinue } }
+
 Write-Host "[DONE] Release v$version published!" -ForegroundColor Green
 Write-Host "       https://github.com/DIGSON-2/ab-runner/releases/tag/v$version" -ForegroundColor Cyan

@@ -26,6 +26,7 @@
 - Large request bodies moved to `bodies/` files; history bodies deduplicated in `history-bodies/`.
 - Editor adaptive modes: plain CodeMirror for large text and file-backed mode for bodies over 1 MB.
 - History pages use lightweight summaries; full entries load on demand; large detail blocks expand on click.
+- Release script uses parallel asset upload, SHA256 verification, retry on transient upload errors, latest-only-after-verification, and `-SkipPortable`.
 
 ### Changed
 
