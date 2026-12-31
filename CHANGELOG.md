@@ -20,7 +20,7 @@
 - RU/EN switch, status bar and accessibility layer (ARIA dialogs, focus trap, skip-link).
 - Portable Windows build, winget manifest generator and beta update channel.
 - Whole Runner item in body via `{{$item}}` / `{{$item.path}}`.
-- In-app tutorials (short WebM videos), searchable reference, welcome screen polish.
+- In-app screen-recorded tutorials with cursor and step captions, searchable reference, welcome screen polish.
 - Faster release script: winCodeSign cache reuse and disabled npm rebuild.
 - History details show Runner data, original request body (with placeholders) and sent body separately.
 - Large request bodies moved to `bodies/` files; history bodies deduplicated in `history-bodies/`.

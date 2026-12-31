@@ -6175,14 +6175,14 @@ sendSingleBtn.addEventListener('click', async () => {
     sendSingleBtn.disabled = false;
     sendSingleBtn.textContent = '▶ Отправить';
     sendRequestModal.classList.remove('active');
-    const rd = { status: res.status, statusText: res.statusText, headers: res.headers, data: res.data, url: res.url };
+    const rd = { status: res.status, statusText: res.statusText, headers: res.headers, data: res.data, url: res.url, tests: res.tests || [] };
     buildDetailContent({
       responseData: JSON.stringify(rd),
       error: res.success ? null : res.statusText,
       url: res.url,
       requestBody: res.requestBody,
       requestHeaders: res.requestHeaders,
-      item: `Данные: ${td || '{}'}`,
+      item: td || '',
       stepName: currentStepForSend.name || 'Одиночный запрос',
     });
     detailModalTitle.textContent = `Результат: ${currentStepForSend.name || 'Одиночный запрос'}`;
