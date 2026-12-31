@@ -3,6 +3,9 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('api', {
     getData: () => ipcRenderer.invoke('get-data'),
     saveData: (d) => ipcRenderer.invoke('save-data', d),
+  saveStepBody: (payload) => ipcRenderer.invoke('save-step-body', payload),
+  openStepBody: (payload) => ipcRenderer.invoke('open-step-body', payload),
+  readStepBody: (payload) => ipcRenderer.invoke('read-step-body', payload),
     runCollection: (steps, items, delay, collectionName, environment, collectionId, options) =>
         ipcRenderer.invoke('run-collection', { steps, items, delay, collectionName, environment, collectionId, options }),
     stopCollection: () => ipcRenderer.invoke('stop-collection'),
@@ -18,6 +21,7 @@ contextBridge.exposeInMainWorld('api', {
     runScriptLab: (code, data, environment, timeout) =>
         ipcRenderer.invoke('run-script-lab', { code, data, environment, timeout }),
     getHistory: (query) => ipcRenderer.invoke('get-history', query),
+  getHistoryEntry: (id) => ipcRenderer.invoke('get-history-entry', id),
     clearHistory: () => ipcRenderer.invoke('clear-history'),
     clearHistoryFiltered: (filters) => ipcRenderer.invoke('clear-history-filtered', filters),
     saveFile: (content, defaultName) => ipcRenderer.invoke('save-file-dialog', content, defaultName),
@@ -34,6 +38,8 @@ contextBridge.exposeInMainWorld('api', {
     updateRecentCollection: (collectionId, reason) => ipcRenderer.invoke('update-recent-collection', collectionId, reason),
     getRecentCollections: () => ipcRenderer.invoke('get-recent-collections'),
     onShowHotkeys: (callback) => ipcRenderer.on('show-hotkeys', () => callback()),
+  onMenuShowTutorials: (callback) => ipcRenderer.on('menu-show-tutorials', () => callback()),
+  onMenuShowReference: (callback) => ipcRenderer.on('menu-show-reference', () => callback()),
   onMenuCheckUpdates: (callback) => ipcRenderer.on('menu-check-updates', () => callback()),
   onMenuExportDiagnostics: (callback) => ipcRenderer.on('menu-export-diagnostics', () => callback()),
 

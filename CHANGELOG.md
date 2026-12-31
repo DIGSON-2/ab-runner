@@ -19,6 +19,13 @@
 - WebSocket client and gRPC unary client.
 - RU/EN switch, status bar and accessibility layer (ARIA dialogs, focus trap, skip-link).
 - Portable Windows build, winget manifest generator and beta update channel.
+- Whole Runner item in body via `{{$item}}` / `{{$item.path}}`.
+- In-app tutorials (short WebM videos), searchable reference, welcome screen polish.
+- Faster release script: winCodeSign cache reuse and disabled npm rebuild.
+- History details show Runner data, original request body (with placeholders) and sent body separately.
+- Large request bodies moved to `bodies/` files; history bodies deduplicated in `history-bodies/`.
+- Editor adaptive modes: plain CodeMirror for large text and file-backed mode for bodies over 1 MB.
+- History pages use lightweight summaries; full entries load on demand; large detail blocks expand on click.
 
 ### Changed
 

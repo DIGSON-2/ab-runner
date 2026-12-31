@@ -1,6 +1,7 @@
 param(
     [ValidateSet("patch", "minor", "major")]
-    [string]$BumpType = "patch"
+    [string]$BumpType = "patch",
+    [switch]$CleanCache
 )
 
 $ErrorActionPreference = "Stop"
@@ -68,14 +69,18 @@ Write-Host "[MIRROR] Setting npmmirror for Electron and electron-builder binarie
 $env:ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/"
 $env:ELECTRON_BUILDER_BINARIES_MIRROR = "https://npmmirror.com/mirrors/electron-builder-binaries/"
 
-# Очищаем кэш electron-builder, чтобы избежать ошибок с симлинками
+# Кэш winCodeSign по умолчанию не удаляем: повторная загрузка инструментов
+# подписи заметно замедляла каждый релиз. При проблемах используйте -CleanCache.
 $cachePath = "$env:LOCALAPPDATA\electron-builder\Cache\winCodeSign"
-if (Test-Path $cachePath) {
+if ($CleanCache -and (Test-Path $cachePath)) {
     Write-Host "[CACHE] Cleaning winCodeSign cache..." -ForegroundColor Gray
     Remove-Item -Recurse -Force $cachePath -ErrorAction SilentlyContinue
 }
 
+$buildStartedAt = Get-Date
 npm run build:win
+$buildSeconds = [math]::Round(((Get-Date) - $buildStartedAt).TotalSeconds, 1)
+Write-Host "[TIME] Build took $buildSeconds s" -ForegroundColor Gray
 if ($LASTEXITCODE -ne 0) {
     Write-Host "[ERROR] Build failed (npm run build:win)" -ForegroundColor Red
     exit 1

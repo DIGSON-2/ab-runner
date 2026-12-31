@@ -1,0 +1,42 @@
+export const TUTORIALS = [
+  {
+    id: 'start',
+    title: 'Быстрый старт',
+    duration: '15 сек',
+    file: 'assets/tutorials/01-start.webm',
+    poster: 'assets/tutorials/01-start.png',
+    description: 'Коллекции, окружения, запрос, Send и просмотр ответа.',
+  },
+  {
+    id: 'runner',
+    title: 'Runner и данные',
+    duration: '15 сек',
+    file: 'assets/tutorials/02-runner.webm',
+    poster: 'assets/tutorials/02-runner.png',
+    description: 'JSON/CSV/JSONL, подстановки, {{$item}}, параллельный запуск и отчёты.',
+  },
+  {
+    id: 'scripts',
+    title: 'Scripts и авторизация',
+    duration: '15 сек',
+    file: 'assets/tutorials/03-scripts.webm',
+    poster: 'assets/tutorials/03-scripts.png',
+    description: 'Pre/post scripts, refresh token при 401, pm.test и память запроса.',
+  },
+  {
+    id: 'tools',
+    title: 'Инструменты',
+    duration: '15 сек',
+    file: 'assets/tutorials/04-tools.webm',
+    poster: 'assets/tutorials/04-tools.png',
+    description: 'Postman/OpenAPI, cURL, WebSocket, gRPC, proxy, секреты.',
+  },
+  {
+    id: 'organization',
+    title: 'Порядок в коллекциях',
+    duration: '15 сек',
+    file: 'assets/tutorials/05-organization.webm',
+    poster: 'assets/tutorials/05-organization.png',
+    description: 'Поиск с рейтингом, вкладки, палитра, меню и диагностика.',
+  },
+];

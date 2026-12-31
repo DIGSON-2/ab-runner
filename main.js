@@ -31,6 +31,7 @@ const { normalizeGrpcTarget, parseGrpcMethod, parseGrpcMetadata, formatGrpcError
 const { selectRelease } = require('./src/shared/updates');
 const {
   serializeRequestBody,
+  getRequestBodyTemplate,
   buildStepRequestState,
   buildStepScriptRequestState,
   finalizeStepRequestState,
@@ -114,6 +115,9 @@ let splashWindow;
 
 const dataPath = path.join(app.getPath('userData'), 'ab-runner-data.json');
 const historyPath = path.join(app.getPath('userData'), 'ab-runner-history.json');
+const bodiesDir = path.join(app.getPath('userData'), 'bodies');
+const historyBodiesDir = path.join(app.getPath('userData'), 'history-bodies');
+const LARGE_BODY_LIMIT = 300_000;
 const oldCollectionsPath = path.join(app.getPath('userData'), 'ab-runner-collections.json');
 
 // Секреты в JSON шифруются через Electron safeStorage (DPAPI на Windows).
@@ -144,6 +148,142 @@ function protectSensitive(data) {
 
 function unprotectSensitive(data) {
   return transformSensitiveFields(data, decryptSecretValue);
+}
+
+// Большие тела (обычно это многомегабайтные JSON из внешних систем) не
+// должны переписываться целиком при каждом autosave. Храним их рядом с
+// данными отдельными файлами, а в основном JSON оставляем только ссылку.
+function bodyFileNameFor(collectionId, stepId) {
+  const key = `${collectionId || ''}:${stepId || ''}`;
+  return `body-${crypto.createHash('sha1').update(key).digest('hex')}.txt`;
+}
+
+function sanitizeBodyFileName(name) {
+  const base = path.basename(String(name || ''));
+  if (/^body-[a-f0-9]+\.txt$/.test(base)) return base;
+  return '';
+}
+
+function walkDataSteps(data, callback) {
+  const collections = Array.isArray(data?.collections) ? data.collections : [];
+  collections.forEach((collection) => {
+    if (!collection || !Array.isArray(collection.steps)) return;
+    collection.steps.forEach((step, stepIndex) => {
+      if (step && typeof step === 'object') callback(step, collection, stepIndex);
+    });
+  });
+}
+
+function readBodyFile(fileName) {
+  const safe = sanitizeBodyFileName(fileName);
+  if (!safe) return null;
+  try {
+    return fs.readFileSync(path.join(bodiesDir, safe), 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function writeBodyFileSync(fileName, body) {
+  const safe = sanitizeBodyFileName(fileName);
+  if (!safe) return;
+  fs.mkdirSync(bodiesDir, { recursive: true });
+  fs.writeFileSync(path.join(bodiesDir, safe), body, 'utf8');
+}
+
+async function writeBodyFileAsync(fileName, body) {
+  const safe = sanitizeBodyFileName(fileName);
+  if (!safe) throw new Error('Некорректное имя файла body');
+  await fs.promises.mkdir(bodiesDir, { recursive: true });
+  const target = path.join(bodiesDir, safe);
+  const tmpPath = `${target}.${process.pid}.${Date.now()}.tmp`;
+  await fs.promises.writeFile(tmpPath, body, 'utf8');
+  try {
+    await fs.promises.rename(tmpPath, target);
+  } catch (error) {
+    if (['EEXIST', 'EPERM', 'EACCES'].includes(error.code)) {
+      await fs.promises.rm(target, { force: true });
+      await fs.promises.rename(tmpPath, target);
+    } else {
+      throw error;
+    }
+  }
+  return safe;
+}
+
+function hydrateBodiesInPlace(data) {
+  walkDataSteps(data, (step) => {
+    if (!step.bodyFile) return;
+    const body = readBodyFile(step.bodyFile);
+    if (body !== null) {
+      step.body = body;
+      return;
+    }
+    // Marker есть, а файла нет (например, данные перенесли без папки bodies).
+    // Не теряем тело: восстанавливаем файл из ещё сохранённого inline-body.
+    if (typeof step.body === 'string' && step.body) {
+      try {
+        writeBodyFileSync(step.bodyFile, step.body);
+      } catch {
+        /* ignore */
+      }
+    }
+  });
+  return data;
+}
+
+function getHydratedDataCopy(data) {
+  try {
+    return hydrateBodiesInPlace(JSON.parse(JSON.stringify(data || {})));
+  } catch {
+    return data;
+  }
+}
+
+// Старые данные ещё содержат тело внутри основного JSON. При первом чтении
+// выносим его в файл и оставляем marker, чтобы renderer сохранял уже компактно.
+function migrateInlineBodies(data) {
+  let changed = false;
+  walkDataSteps(data, (step, collection, stepIndex) => {
+    if (step.bodyFile) return;
+    if (typeof step.body !== 'string' || step.body.length <= LARGE_BODY_LIMIT) return;
+    const fileName = bodyFileNameFor(
+      collection.id,
+      step.id || step.name || `step-${stepIndex}`,
+    );
+    try {
+      writeBodyFileSync(fileName, step.body);
+      step.bodyFile = fileName;
+      changed = true;
+    } catch (error) {
+      console.error('Не удалось вынести тело запроса в файл:', error.message);
+    }
+  });
+  return changed;
+}
+
+function externalizeBodies(data) {
+  const bodyFiles = [];
+  walkDataSteps(data, (step, collection, stepIndex) => {
+    const body = typeof step.body === 'string' ? step.body : '';
+    let fileName = sanitizeBodyFileName(step.bodyFile);
+    if (!fileName) {
+      if (!body || body.length <= LARGE_BODY_LIMIT) return;
+      fileName = bodyFileNameFor(collection.id, step.id || `step-${stepIndex}`);
+    }
+    if (body) {
+      try {
+        writeBodyFileSync(fileName, body);
+      } catch (error) {
+        console.error('Не удалось сохранить тело запроса в файл:', error.message);
+        return;
+      }
+    }
+    step.bodyFile = fileName;
+    step.body = '';
+    bodyFiles.push({ collectionId: collection.id, stepId: step.id, bodyFile: fileName });
+  });
+  return bodyFiles;
 }
 
 const logger = createFileLogger({ dir: path.join(app.getPath('userData'), 'logs') });
@@ -277,6 +417,9 @@ function buildApplicationMenu() {
   template.push({
     label: 'Помощь',
     submenu: [
+      { label: 'Обучение (видео)', click: () => sendToRenderer('menu-show-tutorials') },
+      { label: 'Справочник', click: () => sendToRenderer('menu-show-reference') },
+      { type: 'separator' },
       { label: 'Горячие клавиши', click: () => sendToRenderer('show-hotkeys') },
       { label: 'Проверить обновления', click: () => sendToRenderer('menu-check-updates') },
       { label: 'Экспорт диагностики', click: () => sendToRenderer('menu-export-diagnostics') },
@@ -804,10 +947,15 @@ function loadHistory() {
       const raw = fs.readFileSync(historyPath, 'utf8');
       const parsed = JSON.parse(raw);
       history = Array.isArray(parsed) ? parsed.filter((e) => e && typeof e === 'object').map((entry) => unprotectSensitive(entry)) : [];
+      history = history.map((entry, index) => {
+        if (entry.id) return entry;
+        return { ...entry, id: `h-legacy-${entry.timestamp || 'unknown'}-${index}` };
+      });
       // Trim history to the last entries on load to manage file size
       if (history.length > HISTORY_MAX_ENTRIES) {
         history = history.slice(0, HISTORY_MAX_ENTRIES);
         saveHistorySync();
+        cleanupUnusedHistoryBodies();
       }
     }
   } catch { history = []; }
@@ -859,9 +1007,87 @@ function scheduleHistorySave() {
   }, HISTORY_SAVE_DELAY_MS);
 }
 
+let historyIdCounter = 0;
+
+function historyBodyFileName(value) {
+  const hash = crypto.createHash('sha256').update(value).digest('hex');
+  return `${hash}.txt`;
+}
+
+// Большие тела истории храним по содержимому: одинаковые 13-мегабайтные
+// body не размножаются в истории и не тормозят каждый autosave.
+function stashHistoryBody(entry, field) {
+  const value = entry[field];
+  if (typeof value !== 'string' || value.length <= LARGE_BODY_LIMIT) return;
+  const fileName = historyBodyFileName(value);
+  try {
+    fs.mkdirSync(historyBodiesDir, { recursive: true });
+    const filePath = path.join(historyBodiesDir, fileName);
+    if (!fs.existsSync(filePath)) fs.writeFileSync(filePath, value, 'utf8');
+    entry[`${field}File`] = fileName;
+    entry[`${field}Size`] = value.length;
+    delete entry[field];
+  } catch (error) {
+    console.error('Не удалось вынести тело истории в файл:', error.message);
+  }
+}
+
+function hydrateHistoryEntry(entry) {
+  if (!entry || typeof entry !== 'object') return entry;
+  const copy = { ...entry };
+  for (const field of ['requestBody', 'requestBodyOriginal']) {
+    const fileName = copy[`${field}File`];
+    if (!fileName) continue;
+    try {
+      copy[field] = fs.readFileSync(path.join(historyBodiesDir, path.basename(fileName)), 'utf8');
+      delete copy[`${field}File`];
+      delete copy[`${field}Size`];
+    } catch {
+      /* файл мог быть удалён — оставляем запись без тела */
+    }
+  }
+  return copy;
+}
+
+function cleanupUnusedHistoryBodies() {
+  try {
+    if (!fs.existsSync(historyBodiesDir)) return;
+    const used = new Set();
+    for (const entry of history) {
+      if (!entry || typeof entry !== 'object') continue;
+      for (const field of ['requestBody', 'requestBodyOriginal']) {
+        const fileName = entry[`${field}File`];
+        if (fileName) used.add(path.basename(fileName));
+      }
+    }
+    for (const fileName of fs.readdirSync(historyBodiesDir)) {
+      if (!used.has(fileName)) {
+        try {
+          fs.rmSync(path.join(historyBodiesDir, fileName), { force: true });
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  } catch {
+    /* best effort */
+  }
+}
+
 function addToHistory(entry) {
+  if (!entry.id) {
+    entry.id = `h-${Date.now().toString(36)}-${(++historyIdCounter).toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+  }
+  // Статичное тело не дублируем: история покажет его как исходное и
+  // отправленное из одного поля.
+  if (entry.requestBodyOriginal === entry.requestBody) delete entry.requestBodyOriginal;
+  stashHistoryBody(entry, 'requestBody');
+  stashHistoryBody(entry, 'requestBodyOriginal');
   history.unshift(entry);
-  if (history.length > HISTORY_MAX_ENTRIES) history.length = HISTORY_MAX_ENTRIES;
+  if (history.length > HISTORY_MAX_ENTRIES) {
+    history.length = HISTORY_MAX_ENTRIES;
+    cleanupUnusedHistoryBodies();
+  }
   scheduleHistorySave();
 }
 
@@ -891,6 +1117,33 @@ function matchesHistoryFilters(entry, filters = {}) {
   return true;
 }
 
+function summarizeHistoryEntry(entry) {
+  const item = typeof entry.item === 'string' ? entry.item : JSON.stringify(entry.item ?? '');
+  return {
+    id: entry.id,
+    timestamp: entry.timestamp,
+    collection: entry.collection,
+    type: entry.type,
+    // В таблице данные нужны только для превью; полный item приходит при
+    // открытии деталей, поэтому страница истории не тащит мегабайты.
+    item: item.length > 400 ? `${item.slice(0, 400)}…` : item,
+    stepName: entry.stepName,
+    url: entry.url,
+    method: entry.method,
+    status: entry.status,
+    success: entry.success,
+    error: entry.error,
+    durationMs: entry.durationMs,
+    networkDurationMs: entry.networkDurationMs,
+  };
+}
+
+function getHistoryEntry(id) {
+  if (!id) return null;
+  const entry = history.find((item) => item.id === id) || null;
+  return entry ? hydrateHistoryEntry(entry) : null;
+}
+
 function getHistoryPage(query = {}) {
   // Безопасные целые: parseInt('12abc') тихо вернул бы 12, а очень длинная
   // строка страницы потеряла бы точность и сломала срез.
@@ -899,7 +1152,7 @@ function getHistoryPage(query = {}) {
   const filters = query.filters || {};
   const filtered = history.filter(entry => matchesHistoryFilters(entry, filters));
   const start = (page - 1) * pageSize;
-  const entries = pageSize === 0 ? [] : filtered.slice(start, start + pageSize);
+  const entries = pageSize === 0 ? [] : filtered.slice(start, start + pageSize).map(summarizeHistoryEntry);
 
   return {
     entries,
@@ -984,6 +1237,9 @@ function readData() {
   try {
     const raw = fs.readFileSync(dataPath, 'utf8');
     const d = normalizeAppData(unprotectSensitive(JSON.parse(raw)));
+    const migratedBodies = migrateInlineBodies(d);
+    hydrateBodiesInPlace(d);
+    if (migratedBodies) d.__bodyMigrationNeeded = true;
     if (raw && raw.length > 100) lastWrittenJson = raw;
     dataCache = d;
     return d;
@@ -1010,6 +1266,7 @@ async function writeData(data) {
   const stored = prepareDataForDisk(data, {
     recentCollections: dataCache && Array.isArray(dataCache.recentCollections) ? dataCache.recentCollections : undefined,
   });
+  const bodyFiles = externalizeBodies(stored);
   const json = JSON.stringify(protectSensitive(stored), null, 2);
 
   // Пустое рабочее пространство — это законное действие пользователя
@@ -1025,7 +1282,7 @@ async function writeData(data) {
       const previousJson = lastWrittenJson;
       if (json === previousJson) {
         dataCache = stored;
-        return;
+        return bodyFiles;
       }
 
       if (fs.existsSync(dataPath) && (isEmptyWorkspace || (await shouldRefreshBackup()))) {
@@ -1063,6 +1320,7 @@ async function writeData(data) {
   })();
 
   await writePromise;
+  return bodyFiles;
 }
 
 async function sleep(ms) {
@@ -1084,7 +1342,66 @@ async function retryBusy(operation, attempts = 4) {
 }
 
 ipcMain.handle('get-data', async () => readData());
-ipcMain.handle('save-data', async (event, d) => { await writeData(d); return { success: true }; });
+ipcMain.handle('save-data', async (event, d) => {
+  const bodyFiles = await writeData(d);
+  return { success: true, bodyFiles: Array.isArray(bodyFiles) ? bodyFiles : [] };
+});
+
+ipcMain.handle('save-step-body', async (event, payload = {}) => {
+  const body = typeof payload.body === 'string' ? payload.body : '';
+  const collectionId = payload.collectionId || '';
+  const stepId = payload.stepId || payload.stepName || 'step';
+  let fileName = sanitizeBodyFileName(payload.bodyFile);
+  if (!fileName) fileName = bodyFileNameFor(collectionId, stepId);
+  if (!fileName) return { success: false };
+  await writeBodyFileAsync(fileName, body);
+  // Обновляем память главного процесса, чтобы экспорт/бэкап видели
+  // актуальное тело до следующего полного сохранения.
+  if (dataCache) {
+    const collection = (dataCache.collections || []).find((item) => item.id === collectionId);
+    const step = collection?.steps?.find((item) => item.id === stepId);
+    if (step) {
+      step.bodyFile = fileName;
+      step.body = body;
+    }
+  }
+  return { success: true, bodyFile: fileName };
+});
+
+ipcMain.handle('open-step-body', async (event, payload = {}) => {
+  try {
+    const body = typeof payload.body === 'string' ? payload.body : '';
+    const collectionId = payload.collectionId || '';
+    const stepId = payload.stepId || payload.stepName || 'step';
+    let fileName = sanitizeBodyFileName(payload.bodyFile);
+    if (!fileName) fileName = bodyFileNameFor(collectionId, stepId);
+    if (!fileName) return { success: false, error: 'Некорректное имя файла' };
+    await writeBodyFileAsync(fileName, body);
+    const openError = await shell.openPath(path.join(bodiesDir, fileName));
+    return { success: !openError, error: openError || '', bodyFile: fileName };
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
+});
+
+ipcMain.handle('read-step-body', async (event, payload = {}) => {
+  try {
+    const fileName = sanitizeBodyFileName(payload.bodyFile);
+    if (!fileName) {
+      // Если marker ещё не успел появиться, пробуем вычислить файл по шагу.
+      const fallback = bodyFileNameFor(payload.collectionId || '', payload.stepId || 'step');
+      if (!fallback) return { success: false, error: 'Файл body не найден' };
+      const body = readBodyFile(fallback);
+      if (body === null) return { success: false, error: 'Файл body не найден' };
+      return { success: true, body, bodyFile: fallback };
+    }
+    const body = readBodyFile(fileName);
+    if (body === null) return { success: false, error: 'Файл body не найден' };
+    return { success: true, body, bodyFile: fileName };
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
+});
 
 function normalizeImportedAppData(input) {
   const importedData = input && input.data && typeof input.data === 'object' ? input.data : input;
@@ -1111,8 +1428,8 @@ ipcMain.handle('export-app-backup', async (event, settings = {}) => {
       app: 'AB Runner',
       version: app.getVersion(),
       exportedAt: new Date().toISOString(),
-      data: dataCache || readData(),
-      history,
+      data: getHydratedDataCopy(dataCache || readData()),
+      history: history.map(hydrateHistoryEntry),
       settings: {
         theme: settings.theme || 'dark',
         openTabsLimit: Number.isFinite(Number(settings.openTabsLimit)) ? Number(settings.openTabsLimit) : 10,
@@ -1150,8 +1467,14 @@ ipcMain.handle('import-app-backup', async () => {
     // иначе recentCollections из текущей сессии подменили бы импортированные.
     dataCache = null;
     await writeData(nextData);
+    nextHistory.forEach((entry) => {
+      if (!entry || typeof entry !== 'object') return;
+      stashHistoryBody(entry, 'requestBody');
+      stashHistoryBody(entry, 'requestBodyOriginal');
+    });
     history = nextHistory;
     saveHistorySync();
+    cleanupUnusedHistoryBodies();
 
     return {
       success: true,
@@ -1421,6 +1744,7 @@ ipcMain.handle('run-collection', async (event, payload) => {
           const item = items[i];
           const step = steps[j];
           const stepName = step.name || `Step ${j + 1}`;
+          const requestBodyOriginal = getRequestBodyTemplate(step);
           const prerequestCode = getScriptCode(step, 'prerequest');
           const postresponseCode = getScriptCode(step, 'postresponse');
           let scriptTests = [];
@@ -1476,6 +1800,7 @@ ipcMain.handle('run-collection', async (event, payload) => {
                   responseData: { skipped: true },
                   responseHeaders: {},
                   requestBody: serializeRequestBody(requestState.body),
+                  requestBodyOriginal,
                   requestHeaders: requestState.headers,
                   durationMs: skipDuration,
                   responseTests: scriptTests,
@@ -1583,7 +1908,7 @@ ipcMain.handle('run-collection', async (event, payload) => {
               error: requestSuccess ? null : response.statusText,
               responseData: response.data,
               responseHeaders: response.headers,
-              requestBody,
+              requestBody, requestBodyOriginal,
               requestHeaders,
               durationMs: requestDuration,
               networkDurationMs: networkDuration,
@@ -1645,7 +1970,7 @@ ipcMain.handle('run-collection', async (event, payload) => {
               error: e.message,
               responseData: e.response?.data,
               responseHeaders: e.response?.headers,
-              requestBody,
+              requestBody, requestBodyOriginal,
               requestHeaders,
               durationMs: requestDuration,
               networkDurationMs: 0,
@@ -1705,6 +2030,7 @@ ipcMain.handle('run-collection', async (event, payload) => {
 
         const step = steps[j];
         const stepName = step.name || `Step ${j + 1}`;
+        const requestBodyOriginal = getRequestBodyTemplate(step);
         let currentUrl = replacePlaceholders(step.url, item, env);
         const requestNumber = counter + 1;
         const requestStartTime = Date.now();
@@ -1750,7 +2076,7 @@ ipcMain.handle('run-collection', async (event, payload) => {
               const requestDuration = Date.now() - requestStartTime;
               requestTimes.push(requestDuration);
               const abortError = `Collection aborted: ${abortReason}`;
-              addToHistory({ timestamp: new Date().toISOString(), collection: collectionName, type: 'collection', item: JSON.stringify(item), stepName, url: currentUrl, method: requestMethod, status: 0, success: false, error: abortError, responseData: null, responseHeaders: {}, requestBody, requestHeaders });
+              addToHistory({ timestamp: new Date().toISOString(), collection: collectionName, type: 'collection', item: JSON.stringify(item), stepName, url: currentUrl, method: requestMethod, status: 0, success: false, error: abortError, responseData: null, responseHeaders: {}, requestBody, requestBodyOriginal, requestHeaders });
               const avgTime = getAvgTime(requestTimes);
               sendToRenderer('progress', { itemIndex: i, stepIndex: j, item: JSON.stringify(item), stepName, success: false, status: 0, error: abortError, requestBody, requestHeaders, environment: stepEnv, requestNumber, totalRequests, requestDuration, elapsedMs: Date.now() - startTime, etaMs: 0, avgRequestTime: avgTime, response: null });
               break;
@@ -1760,7 +2086,7 @@ ipcMain.handle('run-collection', async (event, payload) => {
               counter++;
               const requestDuration = Date.now() - requestStartTime;
               requestTimes.push(requestDuration);
-              addToHistory({ timestamp: new Date().toISOString(), collection: collectionName, type: 'collection', item: JSON.stringify(item), stepName, url: currentUrl, method: requestMethod, status: 0, success: false, error: `Pre-request script error: ${scriptResult.error}`, responseData: null, responseHeaders: {}, requestBody, requestHeaders });
+              addToHistory({ timestamp: new Date().toISOString(), collection: collectionName, type: 'collection', item: JSON.stringify(item), stepName, url: currentUrl, method: requestMethod, status: 0, success: false, error: `Pre-request script error: ${scriptResult.error}`, responseData: null, responseHeaders: {}, requestBody, requestBodyOriginal, requestHeaders });
               const avgTime = getAvgTime(requestTimes);
               sendToRenderer('progress', { itemIndex: i, stepIndex: j, item: JSON.stringify(item), stepName, success: false, status: 0, error: `Script: ${scriptResult.error}`, requestBody, requestHeaders, environment: stepEnv, requestNumber, totalRequests, requestDuration, elapsedMs: Date.now() - startTime, etaMs: (totalRequests - counter) * avgTime, avgRequestTime: avgTime, response: null });
               continue;
@@ -1773,7 +2099,7 @@ ipcMain.handle('run-collection', async (event, payload) => {
               requestBody = serializeRequestBody(requestState.body);
               requestHeaders = requestState.headers;
               requestMethod = requestState.method;
-              addToHistory({ timestamp: new Date().toISOString(), collection: collectionName, type: 'collection', item: JSON.stringify(item), stepName, url: currentUrl, method: requestMethod, status: 0, success: true, responseData: { skipped: true }, responseHeaders: {}, requestBody, requestHeaders });
+              addToHistory({ timestamp: new Date().toISOString(), collection: collectionName, type: 'collection', item: JSON.stringify(item), stepName, url: currentUrl, method: requestMethod, status: 0, success: true, responseData: { skipped: true }, responseHeaders: {}, requestBody, requestBodyOriginal, requestHeaders });
               const avgTime = getAvgTime(requestTimes);
               sendToRenderer('progress', { itemIndex: i, stepIndex: j, item: JSON.stringify(item), stepName, success: true, status: 0, requestBody, requestHeaders, environment: stepEnv, requestNumber, totalRequests, requestDuration, elapsedMs: Date.now() - startTime, etaMs: (totalRequests - counter) * avgTime, avgRequestTime: avgTime, response: { status: 0, statusText: 'Skipped', headers: {}, data: { skipped: true }, url: currentUrl } });
               continue;
@@ -1854,7 +2180,7 @@ ipcMain.handle('run-collection', async (event, payload) => {
           }
 
           const requestSuccess = response.status >= 200 && response.status < 400;
-          addToHistory({ timestamp: new Date().toISOString(), collection: collectionName, type: 'collection', item: JSON.stringify(item), stepName, url: currentUrl, method: requestState.method, status: response.status, success: requestSuccess, error: requestSuccess ? null : response.statusText, responseData: response.data, responseHeaders: response.headers, requestBody, requestHeaders: requestState.headers, durationMs: requestDuration, networkDurationMs: networkDuration, sizeBytes: getResponseMeta({ data: response.data }).sizeBytes, finalUrl: networkMeta.finalUrl, redirectCount: networkMeta.redirectCount, responseTests: scriptTests });
+          addToHistory({ timestamp: new Date().toISOString(), collection: collectionName, type: 'collection', item: JSON.stringify(item), stepName, url: currentUrl, method: requestState.method, status: response.status, success: requestSuccess, error: requestSuccess ? null : response.statusText, responseData: response.data, responseHeaders: response.headers, requestBody, requestBodyOriginal, requestHeaders: requestState.headers, durationMs: requestDuration, networkDurationMs: networkDuration, sizeBytes: getResponseMeta({ data: response.data }).sizeBytes, finalUrl: networkMeta.finalUrl, redirectCount: networkMeta.redirectCount, responseTests: scriptTests });
 
           const avgTime = getAvgTime(requestTimes);
           sendToRenderer('progress', { itemIndex: i, stepIndex: j, item: JSON.stringify(item), stepName, success: requestSuccess, status: response.status, error: requestSuccess ? null : response.statusText, requestBody, requestHeaders, environment: stepEnv, requestNumber, totalRequests, requestDuration, elapsedMs: Date.now() - startTime, etaMs: (totalRequests - counter) * avgTime, avgRequestTime: avgTime, response: { status: response.status, statusText: response.statusText, headers: response.headers, data: response.data, url: currentUrl, finalUrl: networkMeta.finalUrl, redirectCount: networkMeta.redirectCount, sizeBytes: getResponseMeta({ data: response.data }).sizeBytes, durationMs: networkDuration, tests: scriptTests }, scriptError });
@@ -1870,7 +2196,7 @@ ipcMain.handle('run-collection', async (event, payload) => {
           const status = e.response ? e.response.status : e.message;
 
           const errorMeta = e.response ? getResponseMeta(e.response) : { finalUrl: '', redirectCount: 0, sizeBytes: 0 };
-          addToHistory({ timestamp: new Date().toISOString(), collection: collectionName, type: 'collection', item: JSON.stringify(item), stepName, url: currentUrl, method: requestMethod, status, success: false, error: e.message, responseData: e.response?.data, responseHeaders: e.response?.headers, requestBody, requestHeaders, durationMs: requestDuration, networkDurationMs: networkStartedAt ? Date.now() - networkStartedAt : 0, sizeBytes: errorMeta.sizeBytes, finalUrl: errorMeta.finalUrl, redirectCount: errorMeta.redirectCount });
+          addToHistory({ timestamp: new Date().toISOString(), collection: collectionName, type: 'collection', item: JSON.stringify(item), stepName, url: currentUrl, method: requestMethod, status, success: false, error: e.message, responseData: e.response?.data, responseHeaders: e.response?.headers, requestBody, requestBodyOriginal, requestHeaders, durationMs: requestDuration, networkDurationMs: networkStartedAt ? Date.now() - networkStartedAt : 0, sizeBytes: errorMeta.sizeBytes, finalUrl: errorMeta.finalUrl, redirectCount: errorMeta.redirectCount });
 
           const avgTime = getAvgTime(requestTimes);
           sendToRenderer('progress', { itemIndex: i, stepIndex: j, item: JSON.stringify(item), stepName, success: false, status, error: e.message, requestBody, requestHeaders, environment: stepEnv || env, requestNumber, totalRequests, requestDuration, elapsedMs: Date.now() - startTime, etaMs: (totalRequests - counter) * avgTime, avgRequestTime: avgTime, response: e.response ? { status: e.response.status, statusText: e.response.statusText, headers: e.response.headers, data: e.response.data, url: currentUrl, finalUrl: errorMeta.finalUrl, redirectCount: errorMeta.redirectCount, sizeBytes: errorMeta.sizeBytes, durationMs: networkStartedAt ? Date.now() - networkStartedAt : 0 } : null, scriptError });
@@ -1944,6 +2270,7 @@ ipcMain.handle('clear-history-filtered', async (event, filters) => {
 
   history = filteredHistory;
   saveHistorySync();
+  cleanupUnusedHistoryBodies();
   return { success: true, deleted: beforeCount - filteredHistory.length };
 });
 
@@ -1955,6 +2282,7 @@ ipcMain.handle('send-single-request', async (event, { step, testData, collection
   let scriptError = null;
   try {
     const item = testData ? JSON.parse(testData) : {};
+    const requestBodyOriginal = getRequestBodyTemplate(step);
     const prerequestCode = getScriptCode(step, 'prerequest');
     const requestState = prerequestCode
       ? buildStepScriptRequestState(step, item, env)
@@ -1980,7 +2308,7 @@ ipcMain.handle('send-single-request', async (event, { step, testData, collection
       if (!scriptResult.success) {
         if (scriptResult.abortCollection) throw new Error(`Aborted: ${scriptResult.error}`);
         const errorResult = { success: false, status: 0, statusText: `Pre-request script error: ${scriptResult.error}`, headers: {}, data: null, url: currentUrl, requestBody, requestHeaders, tests: scriptTests, environment: env };
-        addToHistory({ timestamp: new Date().toISOString(), collection: collectionName || '', type: 'single', item: testData || '{}', stepName: step.name || 'Single request', url: currentUrl, method: requestState.method, status: 0, success: false, error: errorResult.statusText, responseData: null, responseHeaders: {}, requestBody, requestHeaders });
+        addToHistory({ timestamp: new Date().toISOString(), collection: collectionName || '', type: 'single', item: testData || '{}', stepName: step.name || 'Single request', url: currentUrl, method: requestState.method, status: 0, success: false, error: errorResult.statusText, responseData: null, responseHeaders: {}, requestBody, requestBodyOriginal, requestHeaders });
         updateRecentCollection(collectionId, 'executed');
         return errorResult;
       }
@@ -1988,7 +2316,7 @@ ipcMain.handle('send-single-request', async (event, { step, testData, collection
       if (scriptResult.skipRequest) {
         requestBody = serializeRequestBody(requestState.body);
         requestHeaders = requestState.headers;
-        addToHistory({ timestamp: new Date().toISOString(), collection: collectionName || '', type: 'single', item: testData || '{}', stepName: step.name || 'Single request', url: currentUrl, method: requestState.method, status: 0, success: true, responseData: { skipped: true }, responseHeaders: {}, requestBody, requestHeaders: requestState.headers, responseTests: scriptTests });
+        addToHistory({ timestamp: new Date().toISOString(), collection: collectionName || '', type: 'single', item: testData || '{}', stepName: step.name || 'Single request', url: currentUrl, method: requestState.method, status: 0, success: true, responseData: { skipped: true }, responseHeaders: {}, requestBody, requestBodyOriginal, requestHeaders: requestState.headers, responseTests: scriptTests });
         updateRecentCollection(collectionId, 'executed');
         return { success: true, status: 0, statusText: 'Skipped', headers: {}, data: { skipped: true }, url: currentUrl, requestBody, requestHeaders: requestState.headers, tests: scriptTests, environment: env };
       }
@@ -2058,7 +2386,7 @@ ipcMain.handle('send-single-request', async (event, { step, testData, collection
     }
 
     const requestSuccess = response.status >= 200 && response.status < 400;
-    addToHistory({ timestamp: new Date().toISOString(), collection: collectionName || '', type: 'single', item: testData || '{}', stepName: step.name || 'Single request', url: currentUrl, method: requestState.method, status: response.status, success: requestSuccess, error: requestSuccess ? null : response.statusText, responseData: response.data, responseHeaders: response.headers, requestBody, requestHeaders: requestState.headers, responseTests: scriptTests });
+    addToHistory({ timestamp: new Date().toISOString(), collection: collectionName || '', type: 'single', item: testData || '{}', stepName: step.name || 'Single request', url: currentUrl, method: requestState.method, status: response.status, success: requestSuccess, error: requestSuccess ? null : response.statusText, responseData: response.data, responseHeaders: response.headers, requestBody, requestBodyOriginal, requestHeaders: requestState.headers, responseTests: scriptTests });
 
     updateRecentCollection(collectionId, 'executed');
 
@@ -2067,7 +2395,7 @@ ipcMain.handle('send-single-request', async (event, { step, testData, collection
     const errorMeta = e.response ? getResponseMeta(e.response) : { finalUrl: '', redirectCount: 0, sizeBytes: 0 };
     const err = e.response ? { success: false, status: e.response.status, statusText: e.response.statusText, headers: e.response.headers, data: e.response.data, url: e.config?.url || '', finalUrl: errorMeta.finalUrl, redirectCount: errorMeta.redirectCount, sizeBytes: errorMeta.sizeBytes, durationMs: Date.now() - networkStartedAt, requestBody: e.config?.data || null, requestHeaders: e.config?.headers || {}, scriptError, environment: env } : { success: false, status: 0, statusText: e.message, headers: {}, data: null, url: '', durationMs: Date.now() - networkStartedAt, requestBody: null, requestHeaders: {}, tests: scriptTests, scriptError, environment: env };
 
-    addToHistory({ timestamp: new Date().toISOString(), collection: collectionName || '', type: 'single', item: testData || '{}', stepName: step.name || 'Single request', url: err.url, method: step.method, status: err.status, success: false, error: e.message, responseData: err.data, responseHeaders: err.headers, requestBody: err.requestBody, requestHeaders: err.requestHeaders });
+    addToHistory({ timestamp: new Date().toISOString(), collection: collectionName || '', type: 'single', item: testData || '{}', stepName: step.name || 'Single request', url: err.url, method: step.method, status: err.status, success: false, error: e.message, responseData: err.data, responseHeaders: err.headers, requestBody: err.requestBody, requestBodyOriginal, requestHeaders: err.requestHeaders });
 
     updateRecentCollection(collectionId, 'executed');
 
@@ -2127,7 +2455,8 @@ ipcMain.handle('get-history', async (event, query) => {
   if (!query) return history;
   return getHistoryPage(query);
 });
-ipcMain.handle('clear-history', async () => { history = []; saveHistorySync(); return { success: true }; });
+ipcMain.handle('get-history-entry', async (event, id) => getHistoryEntry(id));
+ipcMain.handle('clear-history', async () => { history = []; saveHistorySync(); cleanupUnusedHistoryBodies(); return { success: true }; });
 
 // ================== Save File Dialog ==================
 ipcMain.handle('save-file-dialog', async (event, content, defaultName = 'data.json') => {

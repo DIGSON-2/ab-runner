@@ -30,6 +30,8 @@ import { buildPostmanCollection, postmanFileName } from './postmanExport.js';
 import { buildCollectionFromOpenApi } from './openapiImport.js';
 import { createWebSocketClient, normalizeWebSocketUrl } from './websocketClient.js';
 import { initI18n, setLocale, getLocale, t } from './i18n.js';
+import { HELP_SECTIONS, sectionPlainText } from './helpContent.js';
+import { TUTORIALS } from './tutorials.js';
 import { parseDataText } from './dataImport.js';
 import { filterCommandItems, clampContextMenuPosition, movePaletteSelection } from './palette.js';
 import { summarizeResults, summarizeTests, buildRunnerReport, reportToCsv, selectFailedItems, reportFileName } from './runnerReport.js';
@@ -62,12 +64,15 @@ import {
   destroyAllEditors,
   formatCodeMirrorEditor,
   formatJavaScriptText,
+  HUGE_TEXT_LIMIT,
+  LARGE_TEXT_LIMIT,
   updateEditorsTheme,
 } from './editorManager.js';
 
 let data = { folders: [], collections: [], environments: [], platforms: [], scriptPresets: [] };
 let activeCollectionId = null;
 let activeCollection = null;
+const forceInlineBodyIds = new Set();
 let openTabs = []; // Array of { id, name }
 // id вкладки, которую сейчас перетаскивают (null, если drag не активен).
 let draggingTabId = null;
@@ -269,14 +274,21 @@ if (collectionTabsEl) {
 
 function formatCurrentEditor(editorId) {
   const info = activeEditors.get(editorId);
-  if (!info || !info.editor) {
+  if (!info || (!info.editor && !info.textarea)) {
     toast('Редактор не найден', 'error');
     return;
   }
 
-  const text = info.editor.getValue();
+  const text = info.editor ? info.editor.getValue() : info.textarea.value;
   if (!text.trim()) {
     toast('Нечего форматировать', 'warning');
+    return;
+  }
+
+  // Форматирование десятков мегабайт JSON синхронно блокирует окно.
+  // Для больших body безопаснее поправить формат вручную или во внешнем редакторе.
+  if (text.length > 2_000_000) {
+    toast('Body больше 2 МБ: форматирование может заморозить интерфейс', 'warning', 5000);
     return;
   }
 
@@ -289,7 +301,12 @@ function formatCurrentEditor(editorId) {
       return;
     }
 
-    info.editor.setValue(formatted);
+    if (info.editor) {
+      info.editor.setValue(formatted);
+    } else {
+      info.textarea.value = formatted;
+      info.textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    }
 
     // Сохраняем в step.body. id редактора выглядит как cm-raw-<idx>-<timestamp>,
     // поэтому индекс нужно вырезать целиком: префиксное сравнение путало шаг 1 и шаг 10.
@@ -853,12 +870,16 @@ function initUpdateUi() {
 
 // ================== Умное сохранение ==================
 let saveTimeout = null;
-let saveScheduled = false;
+let saveDirty = false;
+let saveInFlight = false;
 let lastSavedJson = ''; // Для проверки реальных изменений
+const bodyFileSaveTimers = new Map();
 
 // Данные, которые реально уходят на диск. Результаты последнего запуска
 // (activeCollection.results) после перезапуска нигде не показываются, но
 // занимали больше половины файла, поэтому на диск они не попадают.
+// Большие тела (bodyFile) в основной JSON не пишутся: они лежат отдельными
+// файлами в userData/bodies, поэтому autosave не гоняет десятки мегабайт.
 function buildPersistedData() {
   const persisted = {};
   Object.keys(data).forEach((key) => {
@@ -866,61 +887,118 @@ function buildPersistedData() {
     persisted[key] = data[key];
   });
   persisted.collections = (data.collections || []).map((collection) => {
-    if (!collection || !Array.isArray(collection.results)) return collection;
+    if (!collection || typeof collection !== 'object') return collection;
     const copy = { ...collection };
     delete copy.results;
+    if (Array.isArray(collection.steps) && collection.steps.some((step) => step && step.bodyFile)) {
+      copy.steps = collection.steps.map((step) => {
+        if (!step || !step.bodyFile) return step;
+        return { ...step, body: '' };
+      });
+    }
     return copy;
   });
   return persisted;
 }
 
 const debouncedSave = () => {
-  // Если уже запланировано сохранение — не дублируем
-  if (saveScheduled) return;
-  saveScheduled = true;
-
-  // Используем requestIdleCallback — сохраняем когда браузер свободен
-  if ('requestIdleCallback' in window) {
-    requestIdleCallback(doSave, { timeout: 2000 });
-  } else {
-    if (saveTimeout) clearTimeout(saveTimeout);
-    saveTimeout = setTimeout(doSave, 800);
-  }
+  saveDirty = true;
+  // Сбрасываем таймер на каждом изменении: раньше сохранение срабатывало
+  // через 0-2 секунды после ПЕРВОГО нажатия и могло заморозить ввод.
+  if (saveTimeout) clearTimeout(saveTimeout);
+  saveTimeout = setTimeout(() => {
+    saveTimeout = null;
+    if (saveInFlight) return;
+    if ('requestIdleCallback' in window) {
+      requestIdleCallback(() => void doSave(), { timeout: 800 });
+    } else {
+      void doSave();
+    }
+  }, 700);
 };
 
 const doSave = async () => {
+  if (saveInFlight || !saveDirty) return;
+  saveDirty = false;
   try {
     ensurePlatformsShape();
     normalizeScriptPresets();
-    // КРИТИЧЕСКАЯ ОПТИМИЗАЦИЯ: Проверяем, изменились ли данные
-    const currentJson = JSON.stringify(buildPersistedData());
-    if (currentJson === lastSavedJson) {
-      // Данные не изменились — ничего не сохраняем
-      saveScheduled = false;
-      return;
-    }
-
-    await saveData();
-    lastSavedJson = currentJson;
+    const persisted = buildPersistedData();
+    // Проверяем, изменились ли данные, и сериализуем только один раз.
+    const currentJson = JSON.stringify(persisted);
+    if (currentJson === lastSavedJson) return;
+    saveInFlight = true;
+    await saveData(persisted);
   } catch (e) {
     console.error('Save error:', e);
     toast('Ошибка сохранения: ' + e.message, 'error');
   } finally {
-    saveScheduled = false;
+    saveInFlight = false;
+    if (saveDirty && !saveTimeout) {
+      saveTimeout = setTimeout(() => {
+        saveTimeout = null;
+        void doSave();
+      }, 250);
+    }
   }
 };
 
 // Принудительное сохранение (для важных действий)
 const forceSave = async () => {
   if (saveTimeout) clearTimeout(saveTimeout);
-  saveScheduled = false;
+  saveTimeout = null;
+  saveDirty = false;
   try {
     await saveData();
-    lastSavedJson = JSON.stringify(buildPersistedData());
   } catch (e) {
     toast('Ошибка сохранения: ' + e.message, 'error');
   }
 };
+
+function applyBodyFileMarkers(result) {
+  const markers = result?.bodyFiles;
+  if (!Array.isArray(markers) || markers.length === 0) return;
+  const collections = new Map((data.collections || []).map((collection) => [collection.id, collection]));
+  markers.forEach((marker) => {
+    const collection = collections.get(marker.collectionId);
+    const step = collection?.steps?.find((item) => item.id === marker.stepId);
+    if (step && marker.bodyFile) step.bodyFile = marker.bodyFile;
+  });
+}
+
+function flushBodyFileSave(step, collectionId) {
+  if (!step || !window.api?.saveStepBody) return;
+  const body = typeof step.body === 'string' ? step.body : '';
+  if (!step.bodyFile && body.length <= LARGE_TEXT_LIMIT) return;
+  const key = `${collectionId || ''}:${step.id || step.name || ''}`;
+  const pending = bodyFileSaveTimers.get(key);
+  if (pending?.timer) clearTimeout(pending.timer);
+  bodyFileSaveTimers.delete(key);
+  const savePromise = window.api
+    .saveStepBody({ collectionId, stepId: step.id, body })
+    .then((result) => {
+      if (result?.bodyFile && step.bodyFile !== result.bodyFile) {
+        step.bodyFile = result.bodyFile;
+        debouncedSave();
+      }
+    })
+    .catch((error) => console.warn('Large body save failed:', error));
+  return savePromise;
+}
+
+function scheduleBodyFileSave(step, collectionId) {
+  if (!step || !window.api?.saveStepBody) return;
+  const body = typeof step.body === 'string' ? step.body : '';
+  if (!step.bodyFile && body.length <= LARGE_TEXT_LIMIT) return;
+  const key = `${collectionId || ''}:${step.id || step.name || ''}`;
+  const previous = bodyFileSaveTimers.get(key);
+  if (previous?.timer) clearTimeout(previous.timer);
+  const timer = setTimeout(() => {
+    bodyFileSaveTimers.delete(key);
+    void flushBodyFileSave(step, collectionId);
+  }, 500);
+  bodyFileSaveTimers.set(key, { timer, step, collectionId });
+}
 // ================== Sidebar & Resize ==================
 let isResizing = false,
   startX,
@@ -982,6 +1060,7 @@ sidebarToggleBtn.addEventListener('click', () => {
 closeDetailModalBtn.addEventListener('click', () => {
   detailModal.classList.remove('active');
   detailModal.style.zIndex = '';
+  largeDetailPayloads.clear();
 });
 closeSendModalBtn.addEventListener('click', () => {
   sendRequestModal.classList.remove('active');
@@ -2885,6 +2964,8 @@ function getCommandItems() {
     { label: 'Импорт Postman', group: 'Действия', run: () => importFilesBtn.click() },
     { label: 'JSON Generator', group: 'Действия', run: () => globalJsonGeneratorBtn.click() },
     { label: 'История', group: 'Действия', run: () => globalHistoryBtn.click() },
+    { label: 'Обучение (видео)', group: 'Помощь', run: () => openHelpModal('videos') },
+    { label: 'Справочник', group: 'Помощь', run: () => openHelpModal('reference') },
     { label: 'Горячие клавиши', group: 'Действия', run: () => openHotkeysModal() },
     { label: 'Сменить тему', group: 'Действия', run: () => themeToggleBtn.click() },
     { label: 'Проверить обновления', group: 'Действия', run: () => runUpdateCheck() },
@@ -4586,8 +4667,10 @@ function createStepCard(step, idx) {
     radio.addEventListener('change', () => {
       // Сохраняем данные из текущего raw-редактора перед переключением
       const existingEditor = activeEditors.get(rawEditorId);
-      if (existingEditor && existingEditor.editor) {
-        step.body = existingEditor.editor.getValue();
+      if (existingEditor) {
+        step.body = existingEditor.editor
+          ? existingEditor.editor.getValue()
+          : existingEditor.textarea?.value ?? step.body;
       }
       step.bodyType = t.value;
       renderBodyForm();
@@ -4760,12 +4843,16 @@ function createStepCard(step, idx) {
   const renderBodyForm = () => {
     // ВАЖНО: Перед уничтожением формы — сохранить данные из текущего raw-редактора
     const existingEditor = activeEditors.get(rawEditorId);
-    if (existingEditor && existingEditor.editor) {
-      step.body = existingEditor.editor.getValue();
-      try {
-        existingEditor.editor.toTextArea();
-      } catch {
-        /* ignore */
+    if (existingEditor) {
+      step.body = existingEditor.editor
+        ? existingEditor.editor.getValue()
+        : existingEditor.textarea?.value ?? step.body;
+      if (existingEditor.editor) {
+        try {
+          existingEditor.editor.toTextArea();
+        } catch {
+          /* ignore */
+        }
       }
       activeEditors.delete(rawEditorId);
     }
@@ -4879,26 +4966,158 @@ function createStepCard(step, idx) {
           text: 'text',
         };
 
+        const isHugeBody =
+          String(step.body || '').length > HUGE_TEXT_LIMIT && !forceInlineBodyIds.has(step.id);
+        if (isHugeBody) {
+          fmtB.style.display = 'none';
+          itemB.style.display = 'none';
+          const panel = document.createElement('div');
+          panel.className = 'body-file-mode';
+          const megabytes = ((step.body || '').length / 1048576).toFixed(1);
+          const lines = (step.body || '').split('\n').length;
+          const head = txt(
+            'div',
+            `Большое тело: ${megabytes} МБ, ${lines.toLocaleString('ru-RU')} строк. Чтобы окно не зависало, оно не загружается в редактор целиком.`,
+            'body-file-mode-title',
+          );
+          const meta = txt(
+            'div',
+            'Можно открыть файл в системном редакторе (Notepad++/VS Code), отредактировать и нажать «Обновить из файла». Или принудительно открыть здесь — для одной очень длинной строки ввод может быть медленным.',
+            'body-file-mode-meta',
+          );
+          const preview = document.createElement('pre');
+          preview.className = 'body-file-mode-preview';
+          preview.textContent = (step.body || '').slice(0, 20000);
+          const hint = txt(
+            'div',
+            `Показаны первые 20 000 символов из ${(step.body || '').length.toLocaleString('ru-RU')}.`,
+            'body-large-note',
+          );
+          const actions = document.createElement('div');
+          actions.className = 'body-file-mode-actions';
+          const openBtn = document.createElement('button');
+          openBtn.type = 'button';
+          openBtn.className = 'secondary';
+          openBtn.textContent = '📄 Открыть в редакторе ОС';
+          const refreshBtn = document.createElement('button');
+          refreshBtn.type = 'button';
+          refreshBtn.className = 'secondary';
+          refreshBtn.textContent = '↻ Обновить из файла';
+          const inlineBtn = document.createElement('button');
+          inlineBtn.type = 'button';
+          inlineBtn.className = 'secondary';
+          inlineBtn.textContent = '✏️ Редактировать здесь';
+          const copyBtn = document.createElement('button');
+          copyBtn.type = 'button';
+          copyBtn.className = 'secondary';
+          copyBtn.textContent = '📋 Копировать';
+          actions.append(openBtn, refreshBtn, inlineBtn, copyBtn);
+
+          openBtn.onclick = async () => {
+            if (!window.api?.openStepBody) {
+              toast('Открытие файла недоступно', 'error');
+              return;
+            }
+            openBtn.disabled = true;
+            try {
+              const result = await window.api.openStepBody({
+                collectionId: activeCollection?.id,
+                stepId: step.id,
+                bodyFile: step.bodyFile,
+                body: step.body,
+              });
+              if (!result.success) toast(result.error || 'Не удалось открыть файл', 'error', 4000);
+            } catch (error) {
+              toast(error.message || 'Не удалось открыть файл', 'error', 4000);
+            } finally {
+              openBtn.disabled = false;
+            }
+          };
+          refreshBtn.onclick = async () => {
+            if (!window.api?.readStepBody) return;
+            refreshBtn.disabled = true;
+            try {
+              const result = await window.api.readStepBody({
+                collectionId: activeCollection?.id,
+                stepId: step.id,
+                bodyFile: step.bodyFile,
+              });
+              if (!result.success) {
+                toast(result.error || 'Не удалось прочитать файл', 'error', 4000);
+                return;
+              }
+              step.body = result.body;
+              if (result.bodyFile) step.bodyFile = result.bodyFile;
+              debouncedSave();
+              renderBodyForm();
+              toast('Body обновлён из файла', 'success', 2000);
+            } catch (error) {
+              toast(error.message || 'Не удалось прочитать файл', 'error', 4000);
+            } finally {
+              refreshBtn.disabled = false;
+            }
+          };
+          inlineBtn.onclick = () => {
+            forceInlineBodyIds.add(step.id);
+            renderBodyForm();
+            toast('Большой редактор открыт. Для многострочного ввода он может быть медленным.', 'info', 3500);
+          };
+          copyBtn.onclick = async () => {
+            try {
+              await navigator.clipboard.writeText(step.body || '');
+              toast('Body скопирован', 'success', 1500);
+            } catch {
+              toast('Не удалось скопировать Body', 'error');
+            }
+          };
+
+          panel.append(head, meta, actions, preview, hint);
+          bf.append(blr, panel);
+          bodyFormContainer.appendChild(bf);
+          activeEditors.set(rawEditorId, { editor: null, textarea: null, wrapper: panel, large: true, fileMode: true });
+          const currentRawHuge = rawTypes.find((r) => r.value === step.rawType);
+          if (currentRawHuge) step.contentType = currentRawHuge.contentType;
+          break;
+        }
+
+        const isLargeBody = String(step.body || '').length > LARGE_TEXT_LIMIT;
         const { wrapper: cw, editor: ce } = createCodeMirrorEditor(
           bta,
           step.body || '',
           modeMap[step.rawType] || 'text',
           '540px',
         );
-        activeEditors.set(rawEditorId, { editor: ce, wrapper: cw });
+        activeEditors.set(rawEditorId, { editor: ce, wrapper: cw, textarea: bta });
         const itemHint = txt('div', '{{$item}} — весь объект Runner, {{$item.path}} — его поле', 'body-item-hint');
         bf.appendChild(itemHint);
-        const searchPanel = ce
+        if (isLargeBody || !ce) {
+          const megabytes = ((step.body || '').length / 1048576).toFixed(1);
+          bf.appendChild(
+            txt(
+              'div',
+              `Большой текст (${megabytes} МБ): быстрый режим без подсветки, сворачивания и автоформата — ввод не блокирует окно.`,
+              'body-large-note',
+            ),
+          );
+        }
+        const searchPanel = ce && !isLargeBody
           ? createBodySearchPanel(ce, (nextValue) => {
             step.body = nextValue;
             bta.value = nextValue;
             debouncedSave();
+            scheduleBodyFileSave(step, activeCollection?.id);
           }, toast)
           : null;
 
         // ===== АВТОФОРМАТИРОВАНИЕ JSON ПРИ ПЕРВОМ ОТКРЫТИИ =====
         if (ce) {
-          if (!step._wasFormatted && step.rawType === 'json' && step.body && step.body.trim()) {
+          if (
+            !step._wasFormatted &&
+            step.rawType === 'json' &&
+            step.body &&
+            step.body.trim() &&
+            step.body.length <= LARGE_TEXT_LIMIT
+          ) {
             requestAnimationFrame(() => {
               try {
                 const currentText = ce.getValue().trim();
@@ -4919,11 +5138,25 @@ function createStepCard(step, idx) {
             });
           }
 
-          // Автосохранение step.body при каждом изменении
+          // Автосохранение step.body при каждом изменении. Manager уже
+          // синхронизировал hidden textarea, поэтому не копируем документ
+          // второй раз через ce.getValue().
           ce.on('change', () => {
-            step.body = ce.getValue();
-            bta.value = step.body;
+            step.body = bta.value;
             debouncedSave();
+            scheduleBodyFileSave(step, activeCollection?.id);
+          });
+          ce.on('blur', () => {
+            if (isLargeBody || step.bodyFile) void flushBodyFileSave(step, activeCollection?.id);
+          });
+        } else {
+          bta.addEventListener('input', () => {
+            step.body = bta.value;
+            debouncedSave();
+            scheduleBodyFileSave(step, activeCollection?.id);
+          });
+          bta.addEventListener('blur', () => {
+            void flushBodyFileSave(step, activeCollection?.id);
           });
         }
 
@@ -5773,6 +6006,10 @@ function updateRawJsonFromInputs() {
 
 function prepareRawJsonBody(step) {
   if (!step || step.bodyType !== 'raw' || step.rawType !== 'json' || !step.body || !step.body.trim()) return true;
+  // Не парсим мегабайтные тела синхронно перед каждым запуском: это делает
+  // main при реальной отправке, а для интерактивного Send ошибка всё равно
+  // будет показана. Так запуск не замирает на 1-2 секунды.
+  if (String(step.body).length > LARGE_TEXT_LIMIT) return true;
   try {
     const hasPlaceholders = hasJsonPlaceholders(step.body);
     // Placeholders are replaced in the main process when the runner item is
@@ -6087,7 +6324,16 @@ function createHistoryRow(e) {
 function renderHistoryRow(e, container) {
   container.appendChild(createHistoryRow(e));
 }
-function showHistoryDetail(e) {
+async function showHistoryDetail(entrySummary) {
+  let e = entrySummary;
+  if (entrySummary?.id && window.api?.getHistoryEntry) {
+    try {
+      const full = await window.api.getHistoryEntry(entrySummary.id);
+      if (full) e = full;
+    } catch {
+      /* fall back to summary */
+    }
+  }
   const rd = {
     status: e.status,
     statusText: '',
@@ -6105,6 +6351,7 @@ function showHistoryDetail(e) {
     error: e.success ? null : e.error,
     url: e.url,
     requestBody: e.requestBody,
+    requestBodyOriginal: e.requestBodyOriginal ?? e.requestBody,
     requestHeaders: e.requestHeaders,
     item: e.item,
     stepName: e.stepName,
@@ -6293,7 +6540,36 @@ function buildResponseBodySection(resp) {
   return section;
 }
 
-function buildDetailContent({ responseData, error, item, stepName, url, requestBody, requestHeaders }) {
+const DETAIL_LARGE_LIMIT = 100_000;
+const largeDetailPayloads = new Map();
+let largeDetailCounter = 0;
+
+function formatDetailBlock(title, data) {
+  if (data == null || data === '') return '';
+  const raw = typeof data === 'string' ? data : JSON.stringify(data);
+  if (raw == null || raw === '') return '';
+  if (raw.length > DETAIL_LARGE_LIMIT) {
+    const token = `detail-large-${++largeDetailCounter}`;
+    largeDetailPayloads.set(token, data);
+    return `<div class="detail-section"><h3>${escapeHtml(title)}</h3><div class="detail-large-placeholder">${escapeHtml(
+      formatBytes(raw.length),
+    )} — большой блок. <button type="button" class="secondary" data-expand-detail="${token}">Показать полностью</button></div></div>`;
+  }
+  return `<div class="detail-section"><h3>${escapeHtml(title)}</h3><div class="detail-field-value">${formatJsonBlock(
+    data,
+  )}<button class="copy-btn" data-copy="${escapeHtml(raw)}">📋 Копировать</button></div></div>`;
+}
+
+function buildDetailContent({
+  responseData,
+  error,
+  item,
+  stepName,
+  url,
+  requestBody,
+  requestBodyOriginal,
+  requestHeaders,
+}) {
   if (typeof requestHeaders === 'string' && requestHeaders.trim()) {
     try {
       requestHeaders = JSON.parse(requestHeaders);
@@ -6312,70 +6588,116 @@ function buildDetailContent({ responseData, error, item, stepName, url, requestB
     }
   }
 
+  const originalBody = requestBodyOriginal !== undefined ? requestBodyOriginal : requestBody;
+  const sentBody = requestBody;
   let html = '';
+  largeDetailPayloads.clear();
+
   if (resp) {
     const status = resp.status || '';
     const statusClass = status >= 200 && status < 300 ? 'success' : 'error';
-    html += `<div class="detail-section"><h3>Статус</h3><span class="detail-status ${statusClass}">${escapeHtml(String(status))} ${escapeHtml(resp.statusText || '')}</span></div>`;
+    html += `<div class="detail-section"><h3>Статус</h3><span class="detail-status ${statusClass}">${escapeHtml(
+      String(status),
+    )} ${escapeHtml(resp.statusText || '')}</span></div>`;
     html += `<div class="detail-section"><h3>Общая информация</h3>`;
-    if (item)
-      html += `<div class="detail-field"><div class="detail-field-label">Элемент</div><div class="detail-field-value">${escapeHtml(item)}</div></div>`;
     if (stepName)
-      html += `<div class="detail-field"><div class="detail-field-label">Шаг</div><div class="detail-field-value">${escapeHtml(stepName)}</div></div>`;
+      html += `<div class="detail-field"><div class="detail-field-label">Шаг</div><div class="detail-field-value">${escapeHtml(
+        stepName,
+      )}</div></div>`;
     const requestUrl = resp.url || url;
     if (requestUrl) {
       const displayUrl = maskUrl(requestUrl);
-      html += `<div class="detail-field"><div class="detail-field-label">URL</div><div class="detail-field-value">${escapeHtml(displayUrl)}<button class="copy-btn" data-copy="${escapeHtml(displayUrl)}">📋 Копировать</button></div></div>`;
+      html += `<div class="detail-field"><div class="detail-field-label">URL</div><div class="detail-field-value">${escapeHtml(
+        displayUrl,
+      )}<button class="copy-btn" data-copy="${escapeHtml(displayUrl)}">📋 Копировать</button></div></div>`;
     }
     if (resp.finalUrl && resp.finalUrl !== requestUrl) {
       const displayFinalUrl = maskUrl(resp.finalUrl);
-      html += `<div class="detail-field"><div class="detail-field-label">Финальный URL</div><div class="detail-field-value">${escapeHtml(displayFinalUrl)}<button class="copy-btn" data-copy="${escapeHtml(displayFinalUrl)}">📋 Копировать</button></div></div>`;
+      html += `<div class="detail-field"><div class="detail-field-label">Финальный URL</div><div class="detail-field-value">${escapeHtml(
+        displayFinalUrl,
+      )}<button class="copy-btn" data-copy="${escapeHtml(displayFinalUrl)}">📋 Копировать</button></div></div>`;
     }
     const duration = Number(resp.durationMs);
     if (Number.isFinite(duration) && duration > 0) {
-      html += `<div class="detail-field"><div class="detail-field-label">Время ответа</div><div class="detail-field-value">${escapeHtml(formatDuration(duration))}</div></div>`;
+      html += `<div class="detail-field"><div class="detail-field-label">Время ответа</div><div class="detail-field-value">${escapeHtml(
+        formatDuration(duration),
+      )}</div></div>`;
     }
     const size = Number(resp.sizeBytes);
     if (Number.isFinite(size) && size >= 0) {
-      html += `<div class="detail-field"><div class="detail-field-label">Размер ответа</div><div class="detail-field-value">${escapeHtml(formatBytes(size))}</div></div>`;
+      html += `<div class="detail-field"><div class="detail-field-label">Размер ответа</div><div class="detail-field-value">${escapeHtml(
+        formatBytes(size),
+      )}</div></div>`;
     }
     const redirects = Number(resp.redirectCount) || 0;
     if (redirects > 0) {
       html += `<div class="detail-field"><div class="detail-field-label">Редиректы</div><div class="detail-field-value">${redirects}</div></div>`;
     }
     html += `</div>`;
+  } else if (stepName || url) {
+    html += `<div class="detail-section"><h3>Общая информация</h3>`;
+    if (stepName)
+      html += `<div class="detail-field"><div class="detail-field-label">Шаг</div><div class="detail-field-value">${escapeHtml(
+        stepName,
+      )}</div></div>`;
+    if (url) {
+      const displayUrl = maskUrl(url);
+      html += `<div class="detail-field"><div class="detail-field-label">URL</div><div class="detail-field-value">${escapeHtml(
+        displayUrl,
+      )}<button class="copy-btn" data-copy="${escapeHtml(displayUrl)}">📋 Копировать</button></div></div>`;
+    }
+    html += `</div>`;
+  }
 
+  // Данные Runner/элемента и запрошенное тело показываем отдельными блоками.
+  // Так видно и исходный шаблон с {placeholder}, и что именно было подставлено.
+  const itemText = item == null ? '' : typeof item === 'string' ? item : JSON.stringify(item);
+  if (itemText.trim() && itemText.trim() !== '{}' && itemText.trim() !== 'null') {
+    html += formatDetailBlock('Данные запроса', item);
+  }
+  if (originalBody != null && String(originalBody) !== '') {
+    html += formatDetailBlock('Тело запроса (исходное)', originalBody);
+  }
+  if (sentBody != null && String(sentBody) !== '' && sentBody !== originalBody) {
+    html += formatDetailBlock('Тело запроса (отправленное)', sentBody);
+  }
+  if (requestHeaders && Object.keys(requestHeaders).length) {
+    html += formatDetailBlock('Заголовки запроса', requestHeaders);
+  }
+
+  if (resp) {
     if (Array.isArray(resp.tests) && resp.tests.length > 0) {
       const passedTests = resp.tests.filter((test) => test.passed).length;
       html += `<div class="detail-section"><h3>Тесты (${passedTests}/${resp.tests.length})</h3><div class="test-list">`;
       resp.tests.forEach((test) => {
-        html += `<div class="test-row ${test.passed ? 'test-pass' : 'test-fail'}"><span class="test-icon">${test.passed ? '✓' : '✗'}</span><span class="test-name">${escapeHtml(test.name || 'Test')}</span>${test.passed ? '' : `<span class="test-error">${escapeHtml(test.error || '')}</span>`}</div>`;
+        html += `<div class="test-row ${test.passed ? 'test-pass' : 'test-fail'}"><span class="test-icon">${
+          test.passed ? '✓' : '✗'
+        }</span><span class="test-name">${escapeHtml(test.name || 'Test')}</span>${
+          test.passed ? '' : `<span class="test-error">${escapeHtml(test.error || '')}</span>`
+        }</div>`;
       });
       html += `</div></div>`;
     }
-
-    if (requestHeaders && Object.keys(requestHeaders).length) {
-      html += `<div class="detail-section"><h3>Заголовки запроса</h3><div class="detail-field-value">${formatJsonBlock(requestHeaders)}<button class="copy-btn" data-copy="${escapeHtml(JSON.stringify(requestHeaders, null, 2))}">📋 Копировать</button></div></div>`;
-    }
-    if (requestBody) {
-      html += `<div class="detail-section"><h3>Тело запроса</h3><div class="detail-field-value">${formatJsonBlock(requestBody)}<button class="copy-btn" data-copy="${escapeHtml(typeof requestBody === 'string' ? requestBody : JSON.stringify(requestBody))}">📋 Копировать</button></div></div>`;
-    }
     if (resp.headers && Object.keys(resp.headers).length) {
       const safeResponseHeaders = maskHeaders(resp.headers);
-      html += `<div class="detail-section"><h3>Заголовки ответа</h3><div class="detail-field-value">${formatJsonBlock(safeResponseHeaders)}<button class="copy-btn" data-copy="${escapeHtml(JSON.stringify(safeResponseHeaders, null, 2))}">📋 Копировать</button></div></div>`;
+      html += formatDetailBlock('Заголовки ответа', safeResponseHeaders);
     }
   } else if (responseData && responseData !== 'null' && responseData !== 'undefined') {
-    html += `<div class="detail-section"><h3>Ответ</h3><div class="detail-field-value">${formatJsonBlock(responseData)}</div></div>`;
+    html += formatDetailBlock('Ответ', responseData);
   } else {
     html += `<div class="detail-section"><h3>Ответ</h3><div class="detail-field-value">Нет данных</div></div>`;
   }
 
   if (error) {
-    html += `<div class="detail-section"><h3>Ошибка</h3><div class="detail-field-value" style="color:var(--danger);">${escapeHtml(error)}`;
+    html += `<div class="detail-section"><h3>Ошибка</h3><div class="detail-field-value" style="color:var(--danger);">${escapeHtml(
+      error,
+    )}`;
     try {
       if (resp?.data?.errors?.[0]) {
         const detail = resp.data.errors[0];
-        html += `<br><br><strong>Детали от сервера:</strong><br><strong>Статус:</strong> ${escapeHtml(detail.status || '')}<br><strong>Заголовок:</strong> ${escapeHtml(detail.title || '')}`;
+        html += `<br><br><strong>Детали от сервера:</strong><br><strong>Статус:</strong> ${escapeHtml(
+          detail.status || '',
+        )}<br><strong>Заголовок:</strong> ${escapeHtml(detail.title || '')}`;
         if (detail.detail) html += `<br><strong>Описание:</strong> ${escapeHtml(detail.detail)}<br>`;
       }
     } catch {
@@ -6397,7 +6719,32 @@ function buildDetailContent({ responseData, error, item, stepName, url, requestB
       });
     };
   });
+
+  detailContent.querySelectorAll('[data-expand-detail]').forEach((btn) => {
+    btn.onclick = () => {
+      const token = btn.getAttribute('data-expand-detail');
+      const payload = largeDetailPayloads.get(token);
+      if (payload === undefined) return;
+      const wrapper = document.createElement('div');
+      wrapper.className = 'detail-field-value';
+      wrapper.innerHTML = formatJsonBlock(payload);
+      const copy = document.createElement('button');
+      copy.className = 'copy-btn';
+      copy.textContent = '📋 Копировать';
+      copy.onclick = () => {
+        const text = typeof payload === 'string' ? payload : JSON.stringify(payload);
+        navigator.clipboard.writeText(text).then(() => {
+          copy.textContent = '✓ Скопировано';
+          setTimeout(() => (copy.textContent = '📋 Копировать'), 2000);
+        });
+      };
+      wrapper.appendChild(copy);
+      btn.closest('.detail-large-placeholder')?.replaceWith(wrapper);
+      largeDetailPayloads.delete(token);
+    };
+  });
 }
+
 // ================== Global History ==================
 let globalHistoryRenderToken = 0;
 
@@ -7098,6 +7445,12 @@ async function loadData() {
     // Запоминаем состояние сразу после загрузки: иначе первый же автосейв
     // перезаписывал многомегабайтный файл без реальных изменений.
     lastSavedJson = JSON.stringify(buildPersistedData());
+    if (data.__bodyMigrationNeeded) {
+      delete data.__bodyMigrationNeeded;
+      // Старые тела уже вынесены главным процессом в bodies/*; один раз
+      // перезаписываем основной JSON компактно.
+      setTimeout(() => void forceSave(), 150);
+    }
   } catch (e) {
     console.error('❌ Ошибка загрузки данных:', e);
     data.__loadFailed = true;
@@ -7105,7 +7458,7 @@ async function loadData() {
     toast('Ошибка загрузки данных', 'error');
   }
 }
-async function saveData() {
+async function saveData(prebuilt) {
   if (!data.environments) {
     console.error('⚠️ ВНИМАНИЕ: data.environments отсутствует!');
     data.environments = [];
@@ -7117,9 +7470,10 @@ async function saveData() {
   }
   ensurePlatformsShape();
   normalizeScriptPresets();
-  const persisted = buildPersistedData();
-  await window.api.saveData(persisted);
-  lastSavedJson = JSON.stringify(persisted);
+  const persisted = prebuilt || buildPersistedData();
+  const result = await window.api.saveData(persisted);
+  applyBodyFileMarkers(result);
+  lastSavedJson = JSON.stringify(buildPersistedData());
 }
 
 // ================== Горячие клавиши ==================
@@ -7374,6 +7728,8 @@ if (hotkeysBtn)
 if (closeHotkeysModalBtn) closeHotkeysModalBtn.addEventListener('click', closeHotkeysModal);
 // Пункт меню Electron "Помощь → Горячие клавиши"
 if (window.api?.onShowHotkeys) window.api.onShowHotkeys(() => openHotkeysModal());
+if (window.api?.onMenuShowTutorials) window.api.onMenuShowTutorials(() => openHelpModal('videos'));
+if (window.api?.onMenuShowReference) window.api.onMenuShowReference(() => openHelpModal('reference'));
 if (window.api?.onMenuExportDiagnostics) window.api.onMenuExportDiagnostics(() => exportDiagnostics());
 
 function topActiveModal() {
@@ -7570,6 +7926,134 @@ document.getElementById('languageToggleBtn')?.addEventListener('click', () => {
   setStatusBarRunner(runnerRunActive ? t('status.runnerRunning') : t('status.runnerReady'));
   setStatusBarLast(lastStatusBarText);
   toast(t('common.languageChanged', { language: next.toUpperCase() }), 'info', 1500);
+});
+
+let helpVideosRendered = false;
+let helpCurrentSection = HELP_SECTIONS[0]?.id || '';
+
+function renderHelpVideos() {
+  if (helpVideosRendered) return;
+  const grid = document.getElementById('helpVideoGrid');
+  if (!grid) return;
+  helpVideosRendered = true;
+  grid.innerHTML = '';
+  TUTORIALS.forEach((tutorial) => {
+    const card = document.createElement('div');
+    card.className = 'help-video-card';
+
+    const video = document.createElement('video');
+    video.controls = true;
+    video.preload = 'metadata';
+    video.playsInline = true;
+    video.src = tutorial.file;
+    if (tutorial.poster) video.poster = tutorial.poster;
+    video.setAttribute('aria-label', `Видео: ${tutorial.title}`);
+    video.addEventListener('play', () => {
+      grid.querySelectorAll('video').forEach((other) => {
+        if (other !== video) other.pause();
+      });
+    });
+
+    const body = document.createElement('div');
+    body.className = 'help-video-body';
+    const head = document.createElement('div');
+    head.className = 'help-video-head';
+    const title = document.createElement('div');
+    title.className = 'help-video-title';
+    title.textContent = tutorial.title;
+    const duration = document.createElement('span');
+    duration.className = 'help-video-duration';
+    duration.textContent = tutorial.duration;
+    head.append(title, duration);
+    const desc = document.createElement('div');
+    desc.className = 'help-video-desc';
+    desc.textContent = tutorial.description;
+    body.append(head, desc);
+    card.append(video, body);
+    grid.appendChild(card);
+  });
+}
+
+function renderHelpNav() {
+  const nav = document.getElementById('helpNavList');
+  if (!nav) return;
+  const query = (document.getElementById('helpSearchInput')?.value || '').trim().toLowerCase();
+  const sections = HELP_SECTIONS.filter((section) => !query || sectionPlainText(section).includes(query));
+  nav.innerHTML = '';
+  if (sections.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'help-nav-empty';
+    empty.textContent = 'Ничего не найдено';
+    nav.appendChild(empty);
+    return;
+  }
+  sections.forEach((section) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `help-nav-item${section.id === helpCurrentSection ? ' active' : ''}`;
+    button.dataset.sectionId = section.id;
+    button.textContent = `${section.icon} ${section.title}`;
+    button.onclick = () => showHelpSection(section.id);
+    nav.appendChild(button);
+  });
+  if (!sections.some((section) => section.id === helpCurrentSection)) {
+    showHelpSection(sections[0].id);
+  }
+}
+
+function showHelpSection(id) {
+  const section = HELP_SECTIONS.find((item) => item.id === id) || HELP_SECTIONS[0];
+  if (!section) return;
+  helpCurrentSection = section.id;
+  const content = document.getElementById('helpContent');
+  if (content) {
+    content.innerHTML = `<h3>${section.icon} ${section.title}</h3><p class="help-summary">${section.summary}</p>${section.html}`;
+    content.scrollTop = 0;
+  }
+  document.querySelectorAll('#helpNavList .help-nav-item').forEach((button) => {
+    button.classList.toggle('active', button.dataset.sectionId === section.id);
+  });
+}
+
+function setHelpTab(tab) {
+  const videos = tab !== 'reference';
+  document.getElementById('helpTabVideosBtn')?.classList.toggle('active', videos);
+  document.getElementById('helpTabReferenceBtn')?.classList.toggle('active', !videos);
+  document.getElementById('helpTabVideosBtn')?.setAttribute('aria-selected', String(videos));
+  document.getElementById('helpTabReferenceBtn')?.setAttribute('aria-selected', String(!videos));
+  const videosPanel = document.getElementById('helpVideosPanel');
+  const referencePanel = document.getElementById('helpReferencePanel');
+  if (videosPanel) videosPanel.hidden = !videos;
+  if (referencePanel) referencePanel.hidden = videos;
+  if (videos) {
+    renderHelpVideos();
+  } else {
+    renderHelpNav();
+    if (!document.getElementById('helpContent')?.innerHTML) showHelpSection(helpCurrentSection);
+  }
+}
+
+function openHelpModal(tab = 'videos') {
+  const modal = document.getElementById('helpModal');
+  if (!modal) return;
+  modal.classList.add('active');
+  setHelpTab(tab);
+}
+
+function closeHelpModal() {
+  document.getElementById('helpModal')?.classList.remove('active');
+}
+
+document.getElementById('closeHelpModalBtn')?.addEventListener('click', () => closeHelpModal());
+document.getElementById('helpTabVideosBtn')?.addEventListener('click', () => setHelpTab('videos'));
+document.getElementById('helpTabReferenceBtn')?.addEventListener('click', () => setHelpTab('reference'));
+document.getElementById('helpSearchInput')?.addEventListener('input', () => renderHelpNav());
+document.getElementById('emptyStateTutorialsBtn')?.addEventListener('click', () => openHelpModal('videos'));
+document.getElementById('emptyStateReferenceBtn')?.addEventListener('click', () => openHelpModal('reference'));
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && document.getElementById('helpModal')?.classList.contains('active')) {
+    closeHelpModal();
+  }
 });
 
 // Init

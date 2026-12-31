@@ -20,6 +20,54 @@ function serializeRequestBody(data) {
   return typeof data === 'string' ? data : data == null ? null : JSON.stringify(data);
 }
 
+// Тело в том виде, в котором его задал пользователь: без подстановки
+// переменных и без изменений из pre-request script. History показывает его
+// отдельно от данных Runner и фактически отправленного тела.
+function getRequestBodyTemplate(step) {
+  if (!step) return null;
+  const bodyType = step.bodyType || 'raw';
+  if (bodyType === 'none') return null;
+  if (bodyType === 'raw') return step.body || '';
+  if (bodyType === 'form-data') {
+    return JSON.stringify(
+      (step.formData || []).map((field) => ({
+        key: field?.key || '',
+        value: field?.value || '',
+        type: field?.type || 'text',
+        filePath: field?.filePath || undefined,
+        enabled: field?.enabled !== false,
+      })),
+      null,
+      2,
+    );
+  }
+  if (bodyType === 'urlencoded') {
+    return JSON.stringify(
+      (step.urlencoded || []).map((field) => ({
+        key: field?.key || '',
+        value: field?.value || '',
+        enabled: field?.enabled !== false,
+      })),
+      null,
+      2,
+    );
+  }
+  if (bodyType === 'graphql') {
+    return JSON.stringify(
+      {
+        query: step.graphql?.query || '',
+        variables: step.graphql?.variables || '',
+      },
+      null,
+      2,
+    );
+  }
+  if (bodyType === 'binary') {
+    return step.binaryPath ? `[Файл: ${step.binaryPath}]` : null;
+  }
+  return step.body || null;
+}
+
 const PLACEHOLDER_PATH = '[A-Za-z0-9_$-]+(?:\\.[A-Za-z0-9_$-]+)*';
 
 /**
@@ -210,6 +258,7 @@ function applyRequestStatePlaceholders(state, item, env) {
 
 module.exports = {
   serializeRequestBody,
+  getRequestBodyTemplate,
   validateUnquotedJsonPlaceholders,
   buildRequestBody,
   buildStepRequestState,

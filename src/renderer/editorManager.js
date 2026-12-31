@@ -1,5 +1,94 @@
 export const activeEditors = new Map();
 
+// CodeMirror 5 is great for normal requests, but a multi-megabyte body in one
+// line makes wrap/fold/tokenization block the UI. Above this limit the editor
+// falls back to a native textarea (fast browser implementation).
+export const LARGE_TEXT_LIMIT = 300_000;
+// Above this size even a plain CodeMirror line is expensive to lay out when it
+// is one huge line. Such bodies are shown as a file-backed preview by default
+// and can still be edited explicitly or in the OS editor.
+export const HUGE_TEXT_LIMIT = 1_000_000;
+const LONG_LINE_LIMIT = 12_000;
+const HUGE_LINE_LIMIT = 60_000;
+
+export function isLargeEditorText(value) {
+  return String(value == null ? '' : value).length > LARGE_TEXT_LIMIT;
+}
+
+export function getEditorFeatureOptions(value, mode = 'text') {
+  const text = String(value == null ? '' : value);
+  let longestLine = 0;
+  let lineStart = 0;
+  for (let i = 0; i <= text.length; i += 1) {
+    if (i === text.length || text.charCodeAt(i) === 10) {
+      const lineLength = i - lineStart;
+      if (lineLength > longestLine) longestLine = lineLength;
+      lineStart = i + 1;
+    }
+  }
+  const longLine = longestLine > LONG_LINE_LIMIT;
+  const hugeLine = longestLine > HUGE_LINE_LIMIT;
+  const large = text.length > LARGE_TEXT_LIMIT;
+  return {
+    lineWrapping: !large && !longLine,
+    foldGutter: !large && !longLine,
+    matchBrackets: !large && !hugeLine,
+    styleActiveLine: !large && !longLine,
+    autoCloseBrackets: !hugeLine,
+    lineNumbers: !large,
+    mode: hugeLine ? 'text' : mode,
+  };
+}
+
+function createPlainTextEditor(textarea, initialValue, height) {
+  const wrapper = document.createElement('div');
+  wrapper.className = 'cm-wrapper cm-plain-large';
+  textarea.value = initialValue;
+  textarea.style.display = '';
+  textarea.style.width = '100%';
+  textarea.style.height = height;
+  textarea.style.minHeight = height;
+  textarea.style.resize = 'vertical';
+  textarea.style.whiteSpace = 'pre';
+  textarea.style.overflow = 'auto';
+  textarea.wrap = 'off';
+  textarea.spellcheck = false;
+  wrapper.appendChild(textarea);
+  return { wrapper, editor: null, textarea, large: true };
+}
+
+function createLargeCodeMirror(textarea, initialValue, height) {
+  const wrapper = document.createElement('div');
+  wrapper.className = 'cm-wrapper cm-large';
+  const currentTheme = localStorage.getItem('ab-runner-theme') || 'dark';
+  // Plain mode is intentionally used here: tokenization of a multi-megabyte
+  // single line made CodeMirror take 10x longer on every keystroke.
+  const editor = CodeMirror(wrapper, {
+    value: initialValue,
+    mode: 'text',
+    theme: 'default',
+    lineNumbers: false,
+    lineWrapping: false,
+    autoCloseBrackets: false,
+    matchBrackets: false,
+    styleActiveLine: false,
+    foldGutter: false,
+    gutters: [],
+    tabSize: 2,
+    indentUnit: 2,
+    indentWithTabs: false,
+    viewportMargin: 30,
+  });
+  editor.setSize('100%', height);
+  textarea.style.display = 'none';
+  wrapper.appendChild(textarea);
+  wrapper.classList.add('theme-' + currentTheme);
+  editor.on('change', () => {
+    textarea.value = editor.getValue();
+  });
+  return { wrapper, editor, textarea, large: true };
+}
+
 export function formatJavaScriptText(source = '') {
   const text = String(source || '').replace(/\r\n?/g, '\n').trim();
   if (!text) return '';
@@ -97,29 +186,34 @@ export function formatCodeMirrorEditor(editor, fallbackTextarea = null) {
 
 export function createCodeMirrorEditor(textarea, initialValue = '', mode = 'javascript', height = '180px') {
   const editorValue = initialValue == null || initialValue === 'undefined' ? '' : String(initialValue);
+  if (isLargeEditorText(editorValue)) {
+    if (typeof CodeMirror === 'undefined') return createPlainTextEditor(textarea, editorValue, height);
+    return createLargeCodeMirror(textarea, editorValue, height);
+  }
+  if (typeof CodeMirror === 'undefined') {
+    return createPlainTextEditor(textarea, editorValue, height);
+  }
   textarea.value = editorValue;
   const wrapper = document.createElement('div');
   wrapper.className = 'cm-wrapper';
-  if (typeof CodeMirror === 'undefined') {
-    textarea.style.display = '';
-    wrapper.appendChild(textarea);
-    return { wrapper, editor: null };
-  }
   const currentTheme = localStorage.getItem('ab-runner-theme') || 'dark';
+  const features = getEditorFeatureOptions(editorValue, mode);
   const editor = CodeMirror(wrapper, {
     value: editorValue,
-    mode: mode,
+    mode: features.mode,
     theme: 'default',
-    lineNumbers: true,
-    lineWrapping: true,
-    autoCloseBrackets: true,
-    matchBrackets: true,
-    styleActiveLine: true,
+    lineNumbers: features.lineNumbers,
+    lineWrapping: features.lineWrapping,
+    autoCloseBrackets: features.autoCloseBrackets,
+    matchBrackets: features.matchBrackets,
+    styleActiveLine: features.styleActiveLine,
     tabSize: 2,
     indentUnit: 2,
     indentWithTabs: false,
-    foldGutter: true,
-    gutters: ['CodeMirror-linenumbers', 'CodeMirror-foldgutter'],
+    foldGutter: features.foldGutter,
+    gutters: features.foldGutter
+      ? ['CodeMirror-linenumbers', 'CodeMirror-foldgutter']
+      : ['CodeMirror-linenumbers'],
     extraKeys: {
       'Ctrl-/': (cm) => {
         cm.toggleComment({ line: '//', block: ['/*', '*/'], indent: false, padding: ' ', fullLines: true });
@@ -152,8 +246,10 @@ export function createCodeMirrorEditor(textarea, initialValue = '', mode = 'java
     },
   });
   editor.on('change', () => {
+    // Keep the hidden textarea in sync for fallback/save code. The app's own
+    // change handlers read the editor; dispatching an extra input event for a
+    // multi-megabyte document was pure overhead.
     textarea.value = editor.getValue();
-    textarea.dispatchEvent(new Event('input', { bubbles: true }));
   });
   editor.setSize('100%', height);
   textarea.style.display = 'none';
@@ -166,7 +262,7 @@ function escapeRegExp(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function getSearchMatches(text, query, matchCase) {
+function getSearchMatches(text, query, matchCase, limit = 500) {
   if (!query) return [];
   const flags = matchCase ? 'g' : 'gi';
   const regex = new RegExp(escapeRegExp(query), flags);
@@ -175,6 +271,9 @@ function getSearchMatches(text, query, matchCase) {
   while ((match = regex.exec(text)) !== null) {
     matches.push({ from: match.index, to: match.index + match[0].length });
     if (match[0].length === 0) regex.lastIndex++;
+    // Thousands of marks are slower than the search itself and make the
+    // editor unusable. The replace action still replaces all occurrences.
+    if (matches.length >= limit) break;
   }
   return matches;
 }
@@ -277,7 +376,7 @@ export function createBodySearchPanel(editor, onChange, onToast = () => {}) {
     const regex = new RegExp(escapeRegExp(query), matchCase ? 'g' : 'gi');
     const before = editor.getValue();
     const next = before.replace(regex, replacement);
-    const changed = getSearchMatches(before, query, matchCase).length;
+    const changed = (before.match(regex) || []).length;
     if (!changed) return;
     editor.setValue(next);
     if (typeof onChange === 'function') onChange(next);
@@ -291,7 +390,7 @@ export function createBodySearchPanel(editor, onChange, onToast = () => {}) {
 
 // Пересканирование всего тела на каждое нажатие клавиши дорого для больших
 // JSON, поэтому обновляем подсветку совпадений с небольшой задержкой.
-function debounceChange(fn, delay = 200) {
+function debounceChange(fn, delay = 350) {
   let timer = null;
   return () => {
     if (timer) clearTimeout(timer);

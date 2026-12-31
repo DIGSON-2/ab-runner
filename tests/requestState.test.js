@@ -1,5 +1,6 @@
 const {
   serializeRequestBody,
+  getRequestBodyTemplate,
   validateUnquotedJsonPlaceholders,
   buildRequestBody,
   buildStepRequestState,
@@ -148,6 +149,22 @@ describe('request state for scripts', () => {
     expect(serializeRequestBody({ a: 1 })).toBe('{"a":1}');
     expect(serializeRequestBody(null)).toBeNull();
     expect(serializeRequestBody(undefined)).toBeNull();
+  });
+
+  test('getRequestBodyTemplate keeps the authored body and placeholders', () => {
+    expect(getRequestBodyTemplate({ bodyType: 'raw', body: '{"id": {id}}' })).toBe('{"id": {id}}');
+    expect(getRequestBodyTemplate({ bodyType: 'none' })).toBeNull();
+    const form = JSON.parse(
+      getRequestBodyTemplate({
+        bodyType: 'form-data',
+        formData: [{ key: 'field', value: '{{token}}', enabled: true, type: 'text' }],
+      }),
+    );
+    expect(form[0]).toMatchObject({ key: 'field', value: '{{token}}', enabled: true });
+    const graphql = JSON.parse(
+      getRequestBodyTemplate({ bodyType: 'graphql', graphql: { query: 'query { id }', variables: '{}' } }),
+    );
+    expect(graphql.query).toContain('query');
   });
 });
 

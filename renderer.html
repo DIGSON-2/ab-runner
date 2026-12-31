@@ -152,10 +152,19 @@
 
             <!-- Пустое состояние -->
             <div id="emptyState" class="empty-state">
-                <h2>👈 Выберите или создайте коллекцию</h2>
-                <p>Коллекции содержат шаги (запросы), выполняемые для каждого элемента данных.</p>
+                <div class="empty-state-eyebrow">⚡ AB RUNNER</div>
+                <h2>Выберите или создайте коллекцию</h2>
+                <p>Коллекции содержат шаги (запросы), выполняемые для каждого элемента данных. Начните с коллекции или посмотрите короткие видео — они объясняют основные сценарии.</p>
+                <div class="empty-state-features">
+                    <span>📁 Коллекции</span>
+                    <span>🏃 Runner</span>
+                    <span>⚙ Scripts</span>
+                    <span>🧰 Инструменты</span>
+                </div>
                 <div class="empty-state-actions">
                     <button id="emptyStateNewCollectionBtn" class="secondary">➕ Новая коллекция</button>
+                    <button id="emptyStateTutorialsBtn" class="secondary">🎬 Обучение</button>
+                    <button id="emptyStateReferenceBtn" class="secondary">📖 Справочник</button>
                     <button id="emptyStateJsonGeneratorBtn" class="secondary">📝 Создать JSON данных</button>
                     <button id="emptyStateImportPostmanBtn" class="secondary">📥 Импорт Postman</button>
                 </div>
@@ -366,6 +375,34 @@
             <div class="modal-actions">
                 <button id="clearRequestMemoryBtn" class="secondary">Очистить память</button>
                 <button id="closeRequestMemoryFooterBtn" class="secondary">Закрыть</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="helpModal" class="modal" aria-labelledby="helpTitle">
+        <div class="modal-content help-modal">
+            <div class="help-header">
+                <div>
+                    <h2 id="helpTitle" class="help-title">📚 Обучение и справочник</h2>
+                    <p class="help-subtitle">Короткие видео и подробное описание всех возможностей AB Runner</p>
+                </div>
+                <button id="closeHelpModalBtn" class="modal-close-icon" title="Закрыть">✕</button>
+            </div>
+            <div class="help-tabs" role="tablist" aria-label="Обучение и справочник">
+                <button id="helpTabVideosBtn" class="help-tab active" role="tab" aria-selected="true">🎬 Видео</button>
+                <button id="helpTabReferenceBtn" class="help-tab" role="tab" aria-selected="false">📖 Справочник</button>
+            </div>
+            <div id="helpVideosPanel" class="help-panel">
+                <div id="helpVideoGrid" class="help-video-grid"></div>
+            </div>
+            <div id="helpReferencePanel" class="help-panel" hidden>
+                <div class="help-reference-layout">
+                    <aside class="help-nav">
+                        <input id="helpSearchInput" class="help-search-input" type="search" placeholder="Поиск по справочнику">
+                        <div id="helpNavList" class="help-nav-list"></div>
+                    </aside>
+                    <article id="helpContent" class="help-content"></article>
+                </div>
             </div>
         </div>
     </div>
