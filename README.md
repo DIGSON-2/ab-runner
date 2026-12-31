@@ -325,6 +325,43 @@ AB Runner поддерживает два вида подстановок.
 https://example.com/users/1?email=first@example.com
 ```
 
+### Весь объект Runner в body
+
+Если в Runner приходит массив объектов, а body должен содержать **текущий объект целиком**, используйте `{{$item}}`:
+
+```json
+{{$item}}
+```
+
+Для массива:
+
+```json
+[
+  { "id": 1, "name": "A" },
+  { "id": 2, "name": "B" }
+]
+```
+
+Runner отправит два запроса: первый с body `{"id":1,"name":"A"}`, второй с body `{"id":2,"name":"B"}`.
+
+Можно обернуть объект в свой JSON:
+
+```json
+{
+  "payload": {{$item}},
+  "source": "runner"
+}
+```
+
+Или взять отдельное поле:
+
+```json
+{{$item.id}}
+{{$item.user.email}}
+```
+
+В редакторе Raw-body есть кнопка `{{$item}}` для вставки. Также поддерживаются алиасы `{{$data}}` и `{{$this}}`.
+
 ## Окружения
 
 Окружение удобно использовать для значений, которые меняются между стендами:
@@ -779,6 +816,34 @@ password
 token
 ```
 
+Встроенные пресеты:
+
+- `Обновить token при 401` — обновлённый сценарий: проверяет `errors` массивом и объектом, поддерживает `token`, `access_token`, `accessToken` на верхнем уровне и внутри `data`, а также `Authorization` в заголовках login-ответа; проверяет HTTP-статус логина и показывает понятную ошибку вместо тихого сбоя.
+- `SDEK: token по client_credentials` — тот же refresh, но логин через `grantType`, `clientId`, `clientSecret` (`grant_type`, `client_id`, `client_secret`).
+- `Bearer token из ENV` — только pre-request: подставляет `Authorization: Bearer <token>` и падает с понятной ошибкой, если `token` пуст.
+- `Проверка статуса 2xx` — post-response `pm.test` для HTTP 200–299.
+- `Сохранить token из ответа` — извлекает `token`/`access_token`/`accessToken` из ответа и сохраняет в ENV `token`.
+
+Пример использования `pm.retryRequest()`:
+
+```js
+if (pm.response.status === 401) {
+  const login = await pm.sendRequest({
+    method: 'POST',
+    url: pm.env.get('loginUrl'),
+    headers: { 'Content-Type': 'application/json' },
+    body: { username: pm.env.get('username'), password: pm.env.get('password') },
+  });
+
+  const nextToken = login.data?.token || login.data?.data?.accessToken;
+  if (!nextToken) throw new Error('Token was not found in login response');
+
+  pm.env.set('token', nextToken);
+  pm.request.headers.set('Authorization', 'Bearer ' + nextToken);
+  return await pm.retryRequest();
+}
+```
+
 ### Script Lab
 
 В меню `Функции` есть `Script Lab`.
@@ -917,10 +982,12 @@ Runner нужен для массового запуска запросов по
 
 Ограничения и поведение:
 
-- параллельный режим работает только для запросов **без scripts**: скрипты могут менять окружение, и порядок выполнения становится непредсказуемым. Если в шагах есть scripts, приложение покажет предупреждение и не запустит параллельный режим;
+- в параллельном режиме выполняются и scripts (pre-request/post-response): каждый запрос проходит свой auth-сценарий, `pm.retryRequest()` и `pm.sendRequest()` работают;
+- окружение общее: если несколько запросов одновременно делают refresh token, логин может выполниться несколько раз, а итоговое значение `token` будет от последнего завершившегося; для auth-скриптов это безопасно, для скриптов, меняющих общие данные порядкозависимо, лучше использовать `Параллельно = 1`;
 - задержка между запросами применяется к каждому запросу внутри своего воркера;
 - результаты и история фиксируются по мере завершения, поэтому порядок строк может отличаться от порядка данных;
-- `Остановить` прерывает и параллельный запуск.
+- `Остановить` и `pm.abort()` прерывают и параллельный запуск;
+- `Стоп при ошибке` перестаёт запускать новые задачи после первой ошибки, уже отправленные завершаются.
 
 
 Пример файла:

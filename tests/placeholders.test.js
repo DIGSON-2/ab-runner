@@ -48,3 +48,31 @@ describe('replacePlaceholders', () => {
     expect(replacePlaceholders(body, { id: 1 })).toBe(body);
   });
 });
+
+describe('whole Runner item placeholders', () => {
+  const item = { id: 7, name: 'Alex', tags: ['a', 'b'], nested: { code: 'X' } };
+
+  test('serializes the whole item as JSON', () => {
+    expect(replacePlaceholders('{{$item}}', item, {}, { toJson: true })).toBe(JSON.stringify(item));
+    expect(replacePlaceholders('{ $item }', item, {}, { toJson: true })).toBe(JSON.stringify(item));
+    expect(replacePlaceholders('{{$data}}', item, {}, { toJson: true })).toBe(JSON.stringify(item));
+  });
+
+  test('supports nested paths', () => {
+    expect(replacePlaceholders('{{$item.name}}', item, {}, { toJson: true })).toBe('"Alex"');
+    expect(replacePlaceholders('{{$item.tags}}', item, {}, { toJson: true })).toBe('["a","b"]');
+    expect(replacePlaceholders('{{$item.nested.code}}', item, {}, { toJson: true })).toBe('"X"');
+    expect(replacePlaceholders('{{$item.missing}}', item, {}, { toJson: true })).toBe('{{$item.missing}}');
+  });
+
+  test('works inside a JSON body template', () => {
+    const template = '{"payload": {{$item}}, "source": "runner"}';
+    const resolved = replacePlaceholders(template, item, {}, { toJson: true });
+    expect(JSON.parse(resolved)).toEqual({ payload: item, source: 'runner' });
+  });
+
+  test('does not inject objects into non-JSON contexts', () => {
+    expect(replacePlaceholders('http://x/{{$item}}', item, {})).toBe('http://x/{{$item}}');
+    expect(replacePlaceholders('{{$item.name}}', item, {})).toBe('Alex');
+  });
+});

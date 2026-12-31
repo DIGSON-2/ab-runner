@@ -1403,10 +1403,8 @@ ipcMain.handle('run-collection', async (event, payload) => {
   const requestTimes = [];
   const concurrency = clampInt(options?.concurrency, 1, 10, 1);
   const stopOnError = options?.stopOnError === true;
-  const hasScripts = steps.some(
-    (step) => Boolean(getScriptCode(step, 'prerequest') || getScriptCode(step, 'postresponse')),
-  );
-  const useParallel = concurrency > 1 && !hasScripts;
+  const useParallel = concurrency > 1;
+
   let startedCounter = 0;
 
   try {
@@ -1423,6 +1421,10 @@ ipcMain.handle('run-collection', async (event, payload) => {
           const item = items[i];
           const step = steps[j];
           const stepName = step.name || `Step ${j + 1}`;
+          const prerequestCode = getScriptCode(step, 'prerequest');
+          const postresponseCode = getScriptCode(step, 'postresponse');
+          let scriptTests = [];
+          let scriptError = null;
           if (delayMs > 0) {
             await waitForDelay(delayMs, abortController.signal);
             if (currentRun?.cancelled || abortController.signal.aborted) return { success: true };
@@ -1433,7 +1435,80 @@ ipcMain.handle('run-collection', async (event, payload) => {
           let requestHeaders = {};
           let currentUrl = '';
           try {
-            const requestState = buildStepRequestState(step, item, env);
+            const requestState = prerequestCode
+              ? buildStepScriptRequestState(step, item, env)
+              : buildStepRequestState(step, item, env);
+            if (prerequestCode) {
+              const preResult = await executeScript(
+                prerequestCode,
+                {
+                  env,
+                  step,
+                  data: item,
+                  request: requestState,
+                  callbacks: createScriptCallbacks(steps, item, env, abortController.signal),
+                },
+                clampScriptTimeout(step.scripts?.prerequest?.timeout),
+              );
+              if (Array.isArray(preResult.tests)) scriptTests.push(...preResult.tests);
+              const preOutcome = classifyScriptResult(preResult);
+              if (preOutcome === 'abort') {
+                abortReason = preResult.error || 'Aborted by script';
+                abortController.abort();
+                return { success: false };
+              }
+              if (preOutcome === 'skip') {
+                counter += 1;
+                const skipDuration = Date.now() - requestStartTime;
+                requestTimes.push(skipDuration);
+                const skipAvg = getAvgTime(requestTimes);
+                addToHistory({
+                  timestamp: new Date().toISOString(),
+                  collection: collectionName,
+                  type: 'collection',
+                  item: JSON.stringify(item),
+                  stepName,
+                  url: requestState.url,
+                  method: requestState.method,
+                  status: 0,
+                  success: true,
+                  error: null,
+                  responseData: { skipped: true },
+                  responseHeaders: {},
+                  requestBody: serializeRequestBody(requestState.body),
+                  requestHeaders: requestState.headers,
+                  durationMs: skipDuration,
+                  responseTests: scriptTests,
+                });
+                sendToRenderer('progress', {
+                  itemIndex: i,
+                  stepIndex: j,
+                  item: JSON.stringify(item),
+                  stepName,
+                  success: true,
+                  status: 0,
+                  error: null,
+                  requestBody: serializeRequestBody(requestState.body),
+                  requestHeaders: requestState.headers,
+                  environment: env,
+                  requestNumber,
+                  totalRequests,
+                  requestDuration: skipDuration,
+                  elapsedMs: Date.now() - startTime,
+                  etaMs: (totalRequests - counter) * skipAvg,
+                  avgRequestTime: skipAvg,
+                  response: { status: 0, statusText: 'Skipped', headers: {}, data: { skipped: true }, url: requestState.url, tests: scriptTests },
+                  scriptError,
+                });
+                return { success: true };
+              }
+              if (preOutcome === 'error') {
+                scriptError = preResult.error || 'Pre-request script error';
+                throw new Error('Pre-request script: ' + scriptError);
+              }
+              if (preResult.env) Object.assign(env, preResult.env);
+              finalizeStepRequestState(step, item, env, requestState);
+            }
             applyRequestStatePlaceholders(requestState, item, env);
             currentUrl = requestState.url;
             requestBody = serializeRequestBody(requestState.body);
@@ -1441,7 +1516,7 @@ ipcMain.handle('run-collection', async (event, payload) => {
             const requestOptions = getStepRequestOptions(step);
             const networkOptions = getStepNetworkOptions(step);
             const networkStartedAt = Date.now();
-            const response = await sendRequestWithRetries(
+            let response = await sendRequestWithRetries(
               {
                 method: requestState.method,
                 url: requestState.url,
@@ -1457,6 +1532,39 @@ ipcMain.handle('run-collection', async (event, payload) => {
               { retries: requestOptions.retries, signal: abortController.signal },
             );
             const networkDuration = Date.now() - networkStartedAt;
+            if (postresponseCode) {
+              const postResult = await executeScript(
+                postresponseCode,
+                {
+                  env,
+                  step,
+                  data: item,
+                  request: requestState,
+                  response: { status: response.status, statusText: response.statusText, headers: response.headers, data: response.data },
+                  callbacks: createScriptCallbacks(steps, item, env, abortController.signal, requestState),
+                },
+                clampScriptTimeout(step.scripts?.postresponse?.timeout),
+              );
+              if (Array.isArray(postResult.tests)) scriptTests.push(...postResult.tests);
+              if (!postResult.success) {
+                console.error('Post-response script error:', postResult.error);
+                scriptError = postResult.error || 'Post-response script error';
+                if (postResult.abortCollection) {
+                  abortReason = postResult.error || 'Aborted by script';
+                  abortController.abort();
+                }
+              } else if (postResult.result && typeof postResult.result.status !== 'undefined') {
+                response = {
+                  status: postResult.result.status,
+                  statusText: postResult.result.statusText || '',
+                  headers: postResult.result.headers || {},
+                  data: postResult.result.data,
+                };
+                currentUrl = requestState.url;
+                requestBody = serializeRequestBody(requestState.body);
+                requestHeaders = requestState.headers;
+              }
+            }
             const responseMeta = getResponseMeta(response);
             const requestDuration = Date.now() - requestStartTime;
             counter += 1;
@@ -1482,7 +1590,7 @@ ipcMain.handle('run-collection', async (event, payload) => {
               sizeBytes: getResponseMeta({ data: response.data }).sizeBytes,
               finalUrl: responseMeta.finalUrl,
               redirectCount: responseMeta.redirectCount,
-              responseTests: [],
+              responseTests: scriptTests,
             });
             const avgTime = getAvgTime(requestTimes);
             sendToRenderer('progress', {
@@ -1502,6 +1610,7 @@ ipcMain.handle('run-collection', async (event, payload) => {
               elapsedMs: Date.now() - startTime,
               etaMs: (totalRequests - counter) * avgTime,
               avgRequestTime: avgTime,
+              scriptError,
               response: {
                 status: response.status,
                 statusText: response.statusText,
@@ -1512,7 +1621,7 @@ ipcMain.handle('run-collection', async (event, payload) => {
                 redirectCount: responseMeta.redirectCount,
                 sizeBytes: getResponseMeta({ data: response.data }).sizeBytes,
                 durationMs: networkDuration,
-                tests: [],
+                tests: scriptTests,
               },
             });
             return { success: requestSuccess };
@@ -1543,7 +1652,7 @@ ipcMain.handle('run-collection', async (event, payload) => {
               sizeBytes: errorMeta.sizeBytes,
               finalUrl: errorMeta.finalUrl,
               redirectCount: errorMeta.redirectCount,
-              responseTests: [],
+              responseTests: scriptTests,
             });
             const avgTime = getAvgTime(requestTimes);
             sendToRenderer('progress', {
@@ -1563,6 +1672,7 @@ ipcMain.handle('run-collection', async (event, payload) => {
               elapsedMs: Date.now() - startTime,
               etaMs: (totalRequests - counter) * avgTime,
               avgRequestTime: avgTime,
+              scriptError,
               response: e.response
                 ? {
                     status: e.response.status,
@@ -1574,7 +1684,7 @@ ipcMain.handle('run-collection', async (event, payload) => {
                     redirectCount: errorMeta.redirectCount,
                     sizeBytes: errorMeta.sizeBytes,
                     durationMs: 0,
-                    tests: [],
+                    tests: scriptTests,
                   }
                 : null,
             });

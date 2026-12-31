@@ -150,3 +150,20 @@ describe('request state for scripts', () => {
     expect(serializeRequestBody(undefined)).toBeNull();
   });
 });
+
+describe('whole Runner item in body', () => {
+  test('sends the complete current object for every Runner item', () => {
+    const { buildRequestBody } = require('../src/shared/requestState');
+    const step = { bodyType: 'raw', rawType: 'json', body: '{{$item}}' };
+    const item = { id: 7, name: 'Alex', codes: ['A', 'B'] };
+    const { data } = buildRequestBody(step, item, {});
+    expect(data).toEqual(item);
+  });
+
+  test('supports wrapping the whole item in a JSON envelope', () => {
+    const { buildRequestBody } = require('../src/shared/requestState');
+    const step = { bodyType: 'raw', rawType: 'json', body: '{"payload": {{$item}}, "source": "runner"}' };
+    const { data } = buildRequestBody(step, { id: 1 }, {});
+    expect(data).toEqual({ payload: { id: 1 }, source: 'runner' });
+  });
+});

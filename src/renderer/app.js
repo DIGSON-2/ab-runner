@@ -4859,7 +4859,13 @@ function createStepCard(step, idx) {
         fmtB.className = 'secondary';
         fmtB.style.cssText = 'padding:2px 10px;font-size:12px;';
         fmtB.textContent = '🎨 Форматировать';
-        blr.appendChild(fmtB);
+        const itemB = document.createElement('button');
+        itemB.type = 'button';
+        itemB.className = 'secondary';
+        itemB.style.cssText = 'padding:2px 10px;font-size:12px;';
+        itemB.textContent = '{{$item}}';
+        itemB.title = 'Вставить весь текущий объект Runner';
+        blr.append(fmtB, itemB);
 
         const bta = document.createElement('textarea');
         bta.className = 'step-body';
@@ -4880,6 +4886,8 @@ function createStepCard(step, idx) {
           '540px',
         );
         activeEditors.set(rawEditorId, { editor: ce, wrapper: cw });
+        const itemHint = txt('div', '{{$item}} — весь объект Runner, {{$item.path}} — его поле', 'body-item-hint');
+        bf.appendChild(itemHint);
         const searchPanel = ce
           ? createBodySearchPanel(ce, (nextValue) => {
             step.body = nextValue;
@@ -5337,13 +5345,7 @@ runCollectionBtn.addEventListener('click', async () => {
   }
   const concurrency = clampInt(concurrencyInput?.value, 1, 10, 1);
   const stopOnError = stopOnErrorInput?.checked === true;
-  const hasScripts = stepsToRun.some(
-    (step) => String(step.scripts?.prerequest?.code || '').trim() || String(step.scripts?.postresponse?.code || '').trim(),
-  );
-  if (concurrency > 1 && hasScripts) {
-    toast('Параллельный режим недоступен: в запросах есть scripts', 'warning', 5000);
-    return;
-  }
+
   const invalidStep = stepsToRun.find((step) => !prepareRawJsonBody(step));
   if (invalidStep) {
     toast(`Проверьте Body в шаге: ${invalidStep.name || 'без названия'}`, 'error', 6000);

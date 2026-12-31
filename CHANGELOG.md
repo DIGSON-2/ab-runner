@@ -10,7 +10,8 @@
 - Context menus, `Ctrl+K` command palette and undo bar.
 - Session cookie jar, redirect control, proxy and mTLS/CA settings.
 - `pm.test` assertions and `pm.expect` helpers.
-- Parallel Runner (up to 10 requests) and stop-on-error.
+- Parallel Runner (up to 10 requests), scripts in parallel, and stop-on-error.
+- Improved auth presets (401 refresh, SDEK, bearer, status assertion, save token).
 - Secrets encryption at rest (`safeStorage`) and masking in details/history/reports.
 - Diagnostics log with rotation and diagnostics export.
 - Postman v2.1 collection export and OpenAPI/Swagger import (JSON/YAML).

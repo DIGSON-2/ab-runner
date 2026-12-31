@@ -7236,3 +7236,10 @@ select:focus:not(:focus-visible) {
 .memory-btn {
   white-space: nowrap;
 }
+
+.body-item-hint {
+  margin-top: 4px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-family: 'Consolas', 'Monaco', monospace;
+}

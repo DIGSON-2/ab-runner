@@ -11,6 +11,24 @@ function replacePlaceholders(template, item, environment = {}, options = {}) {
   const { toJson = false, allowSingle = true } = options;
   const env = environment && typeof environment === 'object' ? environment : {};
   const resolveValue = (match, pathStr) => {
+    // Whole current Runner item: {{$item}} or a nested value {{$item.path}}.
+    const itemPlaceholder = pathStr.match(/^\$(?:item|data|this)(?:\.(.+))?$/);
+    if (itemPlaceholder) {
+      let value = item;
+      if (itemPlaceholder[1]) {
+        for (const key of itemPlaceholder[1].split('.')) {
+          if (value === null || value === undefined || typeof value !== 'object' || !(key in value)) {
+            return match;
+          }
+          value = value[key];
+        }
+      }
+      if (value === undefined) return match;
+      if (value === null) return toJson ? 'null' : '';
+      if (typeof value === 'object') return toJson ? JSON.stringify(value) : match;
+      return toJson ? JSON.stringify(value) : String(value);
+    }
+
     if (!PLACEHOLDER_PATH_REGEX.test(pathStr)) return match;
 
     if (item === null || typeof item !== 'object') {
